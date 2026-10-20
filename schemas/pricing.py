@@ -1,0 +1,119 @@
+"""
+On-Par Enterprise ERP - AI Pricing & Opportunity Pydantic Schemas
+"""
+
+from pydantic import BaseModel, ConfigDict, Field
+from typing import Optional, List, Dict, Any
+from datetime import datetime
+
+
+class ExtractedMarketData(BaseModel):
+    """
+    LLM'den dönen ve Pydantic ile doğrulanan pazar araştırma verisi.
+    """
+    oem_code: str = Field(..., description="Aranan OEM veya parça referans kodu")
+    part_name: Optional[str] = Field(None, description="Parçanın ticari tam adı")
+    brand: Optional[str] = Field(None, description="Parça veya üretici markası (Bosch, Valeo vb.)")
+    price: float = Field(default=0.0, description="Güncel tespit edilen fiyat (TL)")
+    currency: str = Field(default="TRY", description="Para birimi")
+    in_stock: bool = Field(default=True, description="Ürün stokta var mı?")
+    stock_status: Optional[str] = Field(default="Stokta Var", description="Stok açıklama durumu")
+    is_discounted: bool = Field(default=False, description="Ürün indirimde mi?")
+    original_price: Optional[float] = Field(None, description="İndirim öncesi liste fiyatı")
+    discount_percentage: Optional[float] = Field(None, description="İndirim oranı (%)")
+    source_site: Optional[str] = Field(None, description="Verinin çekildiği web sitesi/kaynak")
+    source_url: Optional[str] = Field(None, description="Ürün doğrudan linki")
+    notes: Optional[str] = Field(None, description="Model veya uyumluluk detayları")
+
+    model_config = ConfigDict(extra="ignore")
+
+
+class PendingApprovalResponse(BaseModel):
+    """
+    %15 fiyat güvenlik duvarına takılan ve patron onayı bekleyen kayıtlar.
+    """
+    id: int
+    spare_part_id: int
+    oem_code: Optional[str] = None
+    part_name: str
+    current_price: float
+    market_price: float
+    price_type: str
+    change_percentage: float
+    source_site: Optional[str] = None
+    source_url: Optional[str] = None
+    status: str
+    note: Optional[str] = None
+    created_at: datetime
+    reviewed_at: Optional[datetime] = None
+    reviewed_by: Optional[int] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class OpportunityProductResponse(BaseModel):
+    """
+    Flutter mobil uygulamasında gösterilecek Fırsat Ürünleri.
+    """
+    id: int
+    spare_part_id: Optional[int] = None
+    oem_code: Optional[str] = None
+    part_name: str
+    brand: Optional[str] = None
+    market_price: float
+    reference_price: float
+    discount_percentage: float
+    source_site: Optional[str] = None
+    source_url: Optional[str] = None
+    stock_status: str
+    status: str
+    is_active: bool
+    details: Optional[str] = None
+    created_at: datetime
+    updated_at: Optional[datetime] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ApprovalActionRequest(BaseModel):
+    """
+    Patronun fiyat onay/red aksiyonu.
+    """
+    action: str = Field(..., description="'APPROVE' (Onayla) veya 'REJECT' (Reddet)")
+    apply_to_sell_price: bool = Field(default=False, description="Satış fiyatına da yansıtılsın mı?")
+    custom_sell_price: Optional[float] = Field(None, description="Manuel belirlenen yeni satış fiyatı")
+    note: Optional[str] = Field(None, description="Patron onay/red notu")
+
+
+class OpportunityActionRequest(BaseModel):
+    """
+    Fırsat ürünü durum güncellemesi.
+    """
+    status: str = Field(..., description="'Sipariş Verilebilir', 'Sipariş Edildi', 'Kapatıldı'")
+    is_active: Optional[bool] = None
+    details: Optional[str] = None
+
+
+class AgentRunSummary(BaseModel):
+    """
+    Ajan çalıştırma raporu.
+    """
+    status: str
+    message: str
+    total_scanned: int
+    auto_updated: int
+    approvals_created: int
+    opportunities_found: int
+    errors: List[str] = []
+    duration_seconds: float = 0.0
+
+
+class AgentStatusResponse(BaseModel):
+    """
+    Ajanın mevcut durumu ve metrikleri.
+    """
+    is_running: bool
+    last_run_time: Optional[datetime] = None
+    last_summary: Optional[Dict[str, Any]] = None
+    pending_approvals_count: int
+    active_opportunities_count: int

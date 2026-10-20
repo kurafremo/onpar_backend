@@ -9,22 +9,31 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, and_, func, desc
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Union
 from datetime import datetime, timedelta, timezone
-from pydantic import BaseModel, field_validator, ValidationInfo, ConfigDict, Field
+from pydantic import BaseModel, field_validator, ValidationInfo, ConfigDict, Field, model_validator
 from passlib.context import CryptContext
 from jose import JWTError, jwt
+from google import genai
 
 import re
 import os
 import json
 import time
 import logging
-import google.generativeai as genai
+import sys
+import asyncio
+
 
 import models
 from database import engine, get_db, SessionLocal
 from dotenv import load_dotenv
+from fastapi import BackgroundTasks
+from services.scheduler import agent_scheduler
+
+# Windows üzerinde Playwright'ın alt süreç (tarayıcı) açabilmesi için gerekli izin:
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
 # --- LOGGING KURULUMU ---
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -33,16 +42,15 @@ logger = logging.getLogger("on_par_api")
 # --- 1. ÇEVRE DEĞİŞKENLERİ ---
 load_dotenv()
 
+# Eğer sistem .env'yi okuyamazsa güvenlik amacıyla çökmesini sağla
+if not os.getenv("SQLALCHEMY_DATABASE_URL"):
+    print("KRITIK HATA: .env dosyasi veya SQLALCHEMY_DATABASE_URL bulunamadi!")
+    exit(1)
+
 SECRET_KEY = os.getenv("SECRET_KEY", "ONPAR_ENTERPRISE_SECRET_KEY_SUPER_SECURE_2026_CHANGE_ME")
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60 * 24))  # 1 Gün
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-    logger.info("Google Gemini AI basariyla entegre edildi.")
-else:
-    logger.warning("DIKKAT: GEMINI_API_KEY bulunamadi. AI ozellikleri devre disi kalabilir.")
 
 # Veritabanı tablolarını oluştur
 models.Base.metadata.create_all(bind=engine)
@@ -61,6 +69,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# --- 2.1 AI OTONOM FİYATLANDIRMA VE FIRSAT AJANI ENTEGRASYONU ---
+from api.pricing_router import pricing_router
+from services.scheduler import agent_scheduler
+
+app.include_router(pricing_router)
+
+@app.on_event("startup")
+async def start_autonomous_pricing_agent():
+    try:
+        agent_scheduler.start()
+        logger.info("Otonom Fiyat ve Fırsat Ajanı zamanlayıcısı (APScheduler) başarıyla başlatıldı.")
+    except Exception as e:
+        logger.error(f"Zamanlayıcı başlatılamadı: {e}")
+
+@app.on_event("shutdown")
+async def shutdown_autonomous_pricing_agent():
+    try:
+        agent_scheduler.shutdown()
+        logger.info("Otonom Fiyat ve Fırsat Ajanı zamanlayıcısı güvenle durduruldu.")
+    except Exception as e:
+        logger.error(f"Zamanlayıcı durdurulurken hata: {e}")
 
 # --- 3. ŞİFRELEME VE JWT ALTYAPISI ---
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -157,7 +187,9 @@ class SparePartCreate(BaseModel):
     barcode: Optional[str] = None
     name: str = Field(..., min_length=2, max_length=200)
     brand: Optional[str] = None
+    category: Optional[str] = None
     model: Optional[str] = None
+    compatible_vehicles: Optional[Union[List[str], str]] = None
     oem_code: Optional[str] = None
     stock_quantity: int = Field(0, ge=0)
     buy_price: float = Field(0.0, ge=0.0)
@@ -166,12 +198,46 @@ class SparePartCreate(BaseModel):
     min_stock_alert: int = Field(5, ge=0)
     supplier_id: Optional[int] = None
 
-class SparePartResponse(SparePartCreate):
+class SparePartResponse(BaseModel):
     id: int
+    barcode: Optional[str] = None
+    name: str
+    brand: Optional[str] = None
+    category: Optional[str] = None
+    model: Optional[str] = None
+    compatible_vehicles: Optional[Union[List[str], str]] = None
+    oem_code: Optional[str] = None
+    stock_quantity: int = 0
+    buy_price: float = 0.0
+    sell_price: float = 0.0
+    location: Optional[str] = None
+    min_stock_alert: int = 5
+    critical_stock_level: Optional[int] = None
+    supplier_id: Optional[int] = None
+    is_opportunity: bool = False
     is_deleted: bool = False
-    created_at: datetime
-    updated_at: datetime
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
     model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="after")
+    def sync_fields(self):
+        # 1. Eğer compatible_vehicles boşsa ama model doluysa, model değerini compatible_vehicles'a aktar
+        if not self.compatible_vehicles and self.model:
+            self.compatible_vehicles = self.model
+        # 2. Eğer model boşsa ama compatible_vehicles doluysa, model alanını doldur
+        if not self.model and self.compatible_vehicles:
+            if isinstance(self.compatible_vehicles, list):
+                self.model = ", ".join(self.compatible_vehicles)
+            else:
+                self.model = str(self.compatible_vehicles)
+        # 3. critical_stock_level ile min_stock_alert alanlarını senkronize et
+        if self.critical_stock_level is None and self.min_stock_alert is not None:
+            self.critical_stock_level = self.min_stock_alert
+        elif self.min_stock_alert is None and self.critical_stock_level is not None:
+            self.min_stock_alert = self.critical_stock_level
+        return self
 
 class SaleCreate(BaseModel):
     spare_part_id: int
@@ -375,7 +441,7 @@ def register_device_token(
 
 # --- 11. YEDEK PARÇA YÖNETİMİ ---
 @app.get("/spare-parts", response_model=List[SparePartResponse])
-@app.get("/spare-parts/", response_model=SparePartResponse)
+@app.get("/spare-parts/", response_model=List[SparePartResponse])
 @app.get("/api/spare-parts", response_model=List[SparePartResponse])
 @app.get("/api/spare-parts/", response_model=List[SparePartResponse])
 def list_spare_parts(
@@ -383,6 +449,7 @@ def list_spare_parts(
     limit: int = 100,
     search: Optional[str] = None,
     brand: Optional[str] = None,
+    category: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user)
 ):
@@ -396,14 +463,81 @@ def list_spare_parts(
                 models.SparePart.name.ilike(pattern),
                 models.SparePart.barcode.ilike(pattern),
                 models.SparePart.oem_code.ilike(pattern),
+                models.SparePart.compatible_vehicles.ilike(pattern),
                 models.SparePart.model.ilike(pattern)
             )
         )
 
-    if brand:
-        query = query.filter(models.SparePart.brand.ilike(f"%{brand.strip()}%"))
+    if brand and brand.strip() and brand.strip() != "Tümü":
+        if brand.strip() == "Diğer / Markasız":
+            query = query.filter(
+                or_(
+                    models.SparePart.brand == None,
+                    models.SparePart.brand == "",
+                    models.SparePart.brand.ilike("%Diğer%"),
+                    models.SparePart.brand.ilike("%Markasız%")
+                )
+            )
+        else:
+            query = query.filter(models.SparePart.brand.ilike(f"%{brand.strip()}%"))
+
+    if category and category.strip() and category.strip() != "Tümü":
+        query = query.filter(models.SparePart.category.ilike(f"%{category.strip()}%"))
 
     return query.order_by(desc(models.SparePart.id)).offset(skip).limit(limit).all()
+
+# DİKKAT: /brands ve /categories endpoint'leri /{barcode} yolundan ÖNCE tanımlanmalıdır!
+@app.get("/spare-parts/brands", response_model=List[str])
+@app.get("/spare-parts/brands/", response_model=List[str])
+@app.get("/api/spare-parts/brands", response_model=List[str])
+@app.get("/api/spare-parts/brands/", response_model=List[str])
+def get_spare_part_brands(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """
+    Frontend filtre çipleri için veritabanındaki tüm benzersiz (distinct)
+    parça markalarını alfabetik sıralı liste olarak döndürür.
+    """
+    results = (
+        db.query(models.SparePart.brand)
+        .filter(
+            models.SparePart.is_deleted == False,
+            models.SparePart.brand.isnot(None),
+            models.SparePart.brand != ""
+        )
+        .distinct()
+        .order_by(models.SparePart.brand)
+        .all()
+    )
+    brands = [r[0].strip() for r in results if r[0] and r[0].strip()]
+    return sorted(list(set(brands)), key=lambda s: s.casefold())
+
+@app.get("/spare-parts/categories", response_model=List[str])
+@app.get("/spare-parts/categories/", response_model=List[str])
+@app.get("/api/spare-parts/categories", response_model=List[str])
+@app.get("/api/spare-parts/categories/", response_model=List[str])
+def get_spare_part_categories(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user)
+):
+    """
+    Frontend filtre çipleri için veritabanındaki tüm benzersiz (distinct)
+    parça kategorilerini alfabetik sıralı liste olarak döndürür.
+    """
+    results = (
+        db.query(models.SparePart.category)
+        .filter(
+            models.SparePart.is_deleted == False,
+            models.SparePart.category.isnot(None),
+            models.SparePart.category != ""
+        )
+        .distinct()
+        .order_by(models.SparePart.category)
+        .all()
+    )
+    categories = [r[0].strip() for r in results if r[0] and r[0].strip()]
+    return sorted(list(set(categories)), key=lambda s: s.casefold())
 
 @app.get("/spare-parts/{barcode}", response_model=SparePartResponse)
 @app.get("/spare-parts/{barcode}/", response_model=SparePartResponse)
@@ -440,7 +574,15 @@ def create_spare_part(
         if existing:
             raise HTTPException(status_code=400, detail="Bu barkoda sahip bir parca zaten mevcut.")
 
-    new_part = models.SparePart(**part_in.model_dump())
+    part_data = part_in.model_dump()
+    if isinstance(part_data.get("compatible_vehicles"), list):
+        part_data["compatible_vehicles"] = ", ".join(part_data["compatible_vehicles"])
+    if part_data.get("compatible_vehicles") and not part_data.get("model"):
+        part_data["model"] = part_data["compatible_vehicles"]
+    elif part_data.get("model") and not part_data.get("compatible_vehicles"):
+        part_data["compatible_vehicles"] = part_data["model"]
+
+    new_part = models.SparePart(**part_data)
     db.add(new_part)
     db.commit()
     db.refresh(new_part)
@@ -470,7 +612,15 @@ def update_spare_part(
     if not db_part:
         raise HTTPException(status_code=404, detail="Guncellenecek parca bulunamadi.")
 
-    for field, value in part_in.model_dump(exclude_unset=True).items():
+    dumped = part_in.model_dump(exclude_unset=True)
+    if isinstance(dumped.get("compatible_vehicles"), list):
+        dumped["compatible_vehicles"] = ", ".join(dumped["compatible_vehicles"])
+    if "compatible_vehicles" in dumped and not dumped.get("model"):
+        dumped["model"] = dumped["compatible_vehicles"]
+    elif "model" in dumped and not dumped.get("compatible_vehicles"):
+        dumped["compatible_vehicles"] = dumped["model"]
+
+    for field, value in dumped.items():
         setattr(db_part, field, value)
 
     db_part.updated_at = datetime.now(timezone.utc)
@@ -995,11 +1145,22 @@ def ai_smart_barcode(
     model_candidates = ["gemini-3.5-flash-lite"]
     last_error = None
 
+    # YENİ KOD:
+    gemini_client = genai.Client(api_key=GEMINI_API_KEY) # Kendi API key değişkenin neyse onu yaz
+
     for model_name in model_candidates:
         try:
-            ai_model = genai.GenerativeModel(model_name)
-            response = ai_model.generate_content(prompt)
+            response = gemini_client.models.generate_content(
+                model=model_name,
+                contents=prompt
+            )
             raw_text = response.text.strip()
+            # Eğer orijinal kodunda burada başka işlemler varsa onları buraya koyabilirsin
+            break # İşlem başarılı olursa döngüden çıkması için
+        except Exception as e:  # İŞTE SİLİNEN VE HATAYA SEBEP OLAN KISIM BURASI
+            logger.warning(f"Gemini {model_name} hatasi: {e}")
+            last_error = str(e)
+            continue
             
             # Kod blokları varsa temizle
             raw_text = re.sub(r"^```json\s*", "", raw_text)
@@ -1036,18 +1197,22 @@ def generate_ai_report(
     model_candidates = ["gemini-3.8-flash"]
     last_error = None
 
+    
+    # YENİ KOD:
+    gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
     for model_name in model_candidates:
         try:
-            ai_model = genai.GenerativeModel(model_name)
-            response = ai_model.generate_content(payload.prompt)
-            # Flutter frontend'i {"data": "Rapor Metni"} veya doğrudan text bekleyebilir.
-            # Dio loglarına göre JSON yanıtı yeterli.
+            response = gemini_client.models.generate_content(
+                model=model_name,
+                contents=payload.prompt
+            )
             return {"status": "success", "data": response.text}
         except Exception as e:
             logger.warning(f"Gemini {model_name} rapor uretme basarisiz: {e}")
             last_error = str(e)
             continue
-    
+
     raise HTTPException(status_code=500, detail=f"AI raporu olusturulamadi: {last_error}")
 
 # --- 16. DASHBOARD & İSTATİSTİKLER ---
@@ -1210,7 +1375,7 @@ def get_customer_history(
     history.sort(key=lambda x: x["date"], reverse=True)
     return {"customer_name": cust.name, "current_balance": cust.balance, "history": history}
 
-# --- YENİ EKLENECEK ROTA (Bunu get_customer_history'nin hemen altına ekle) ---
+
 @app.put("/api/customers/{customer_id}")
 @app.put("/api/customers/{customer_id}/")
 @app.put("/customers/{customer_id}")
@@ -1293,3 +1458,15 @@ def get_audit_logs(
             "date": log.created_at
         })
     return result
+
+@app.get("/api/test-ajan")
+async def manuel_ajan_tetikle(background_tasks: BackgroundTasks):
+    """
+    Ajanı zamanlayıcıyı beklemeden manuel olarak anında tetikler.
+    FastAPI BackgroundTasks kullanıldığı için sunucuyu dondurmaz.
+    """
+    background_tasks.add_task(agent_scheduler.execute_agent_job)
+    return {
+        "status": "success", 
+        "message": "Ajan uyandırıldı! Tarama arka planda başladı, Telegram'ı kontrol et."
+    }

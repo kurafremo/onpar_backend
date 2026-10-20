@@ -11,3 +11,8 @@ google-generativeai
 python-dotenv
 pandas
 openpyxl
+apscheduler
+playwright
+beautifulsoup4
+httpx
+anthropic

@@ -55,7 +55,9 @@ class SparePart(Base):
     barcode = Column(String(50), unique=True, index=True, nullable=True)
     name = Column(String(200), index=True, nullable=False)
     brand = Column(String(100), index=True, nullable=True)       # Örn: Bosch, Valeo, Renault
+    category = Column(String(100), index=True, nullable=True)    # Örn: Motor, Fren, Filtre, Debriyaj
     model = Column(String(100), nullable=True)                   # Araç modeli / Motor kodu
+    compatible_vehicles = Column(Text, nullable=True)            # Uyumlu Araçlar (örn: Fiat Egea, Renault Megane)
     oem_code = Column(String(100), index=True, nullable=True)    # Orijinal parça numarası
     stock_quantity = Column(Integer, default=0, nullable=False)
     buy_price = Column(Float, default=0.0, nullable=False)
@@ -74,8 +76,15 @@ class SparePart(Base):
     created_at = Column(DateTime(timezone=True), default=get_utc_now)
     updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
 
+    # Fırsat Ürünü Durumu
+    is_opportunity = Column(Boolean, default=False, index=True)
+
     # Satış kayıtları bağlantısı
     sales = relationship("SaleRecord", back_populates="spare_part")
+
+    # Fiyat Onay ve Fırsat Bağlantıları
+    pending_approvals = relationship("PendingPriceApproval", back_populates="spare_part", cascade="all, delete-orphan")
+    opportunities = relationship("OpportunityProduct", back_populates="spare_part")
 
 
 class SaleRecord(Base):
@@ -175,3 +184,52 @@ class CustomerTransaction(Base):
     # İLİŞKİLER
     customer = relationship("Customer", back_populates="transactions")
     sale_record = relationship("SaleRecord")
+
+
+# --- AI OTOMATİK FİYATLANDIRMA & GÜVENLİK DUVARI TABLOLARI ---
+
+class PendingPriceApproval(Base):
+    __tablename__ = "pending_price_approvals"
+
+    id = Column(Integer, primary_key=True, index=True)
+    spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="CASCADE"), nullable=False, index=True)
+    oem_code = Column(String(100), index=True, nullable=True)
+    part_name = Column(String(200), nullable=False)
+    current_price = Column(Float, nullable=False)           # Sistemdeki mevcut fiyat
+    market_price = Column(Float, nullable=False)            # LLM/Scraper'ın tespit ettiği yeni fiyat
+    price_type = Column(String(20), default="buy")          # 'buy' (alış) veya 'sell' (satış)
+    change_percentage = Column(Float, nullable=False)       # % Değişim oranı (örn: +28.5)
+    source_site = Column(String(200), nullable=True)        # Verinin çekildiği site veya kaynak
+    source_url = Column(Text, nullable=True)                # Kaynak URL
+    status = Column(String(20), default="PENDING", index=True) # 'PENDING', 'APPROVED', 'REJECTED'
+    note = Column(Text, nullable=True)                      # AI veya sistem notu
+    raw_extracted_data = Column(Text, nullable=True)        # JSON string dökümü
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    reviewed_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    spare_part = relationship("SparePart", back_populates="pending_approvals")
+    reviewer = relationship("User")
+
+
+class OpportunityProduct(Base):
+    __tablename__ = "opportunity_products"
+
+    id = Column(Integer, primary_key=True, index=True)
+    spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="SET NULL"), nullable=True, index=True)
+    oem_code = Column(String(100), index=True, nullable=True)
+    part_name = Column(String(200), index=True, nullable=False)
+    brand = Column(String(100), nullable=True)
+    market_price = Column(Float, nullable=False)             # Fırsat fiyatı (piyasa/tedarikçi)
+    reference_price = Column(Float, nullable=False)          # Bizim normal maliyetimiz veya referans fiyat
+    discount_percentage = Column(Float, nullable=False)      # % İndirim / Fırsat oranı
+    source_site = Column(String(200), nullable=True)         # Hangi sitede/tedarikçide bulundu
+    source_url = Column(Text, nullable=True)                 # Doğrudan sipariş linki
+    stock_status = Column(String(50), default="Stokta Var")  # Stok durumu
+    status = Column(String(50), default="Sipariş Verilebilir", index=True) # 'Sipariş Verilebilir', 'Sipariş Edildi', 'Kapatıldı'
+    is_active = Column(Boolean, default=True, index=True)
+    details = Column(Text, nullable=True)                    # AI analiz özeti
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
+
+    spare_part = relationship("SparePart", back_populates="opportunities")
