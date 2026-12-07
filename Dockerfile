@@ -4,6 +4,12 @@ FROM python:3.11-slim
 # 2. Konteyner içinde kendimize bir çalışma klasörü oluşturalım
 WORKDIR /app
 
+# 2.1 PDF Türkçe karakter güvencesi: projeye gömülü assets/fonts/Roboto-*.ttf birincil kaynaktır;
+#     yedek olarak Unicode DejaVu fontları da kurulur (İ, ı, Ş, ş, Ğ, ğ, ₺ siyah kare basmaz).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
 # 3. Kütüphane listemizi (requirements.txt) konteynerin içine kopyala
 COPY requirements.txt .
 

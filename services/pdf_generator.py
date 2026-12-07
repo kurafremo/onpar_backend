@@ -24,8 +24,6 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     HRFlowable,
     KeepTogether,
@@ -39,6 +37,7 @@ from sqlalchemy.orm import Session
 
 import models
 from models import to_decimal
+from services.pdf_fonts import register_unicode_fonts
 
 # Statik PDF kayıt dizini
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,49 +48,19 @@ os.makedirs(STATIC_PDF_DIR, exist_ok=True)
 def _register_turkish_fonts() -> Tuple[str, str, str]:
     """
     Türkçe karakterlerin (Ş, İ, Ğ, Ü, Ö, Ç, ₺) PDF üzerinde bozulmadan basılması için
-    sistemdeki TrueType (Arial / DejaVuSans) fontlarını kaydeder.
-    Bulunamazsa standart Helvetica'ya güvenli geri dönüş yapar.
+    gömülü Unicode TTF ailesini (assets/fonts/Roboto-*.ttf -> DejaVuSans -> Arial) kaydeder.
+    Helvetica'ya ASLA geri düşmez (Linux Docker'da siyah kare ■ basıyordu).
     """
-    regular_name = "ERPFont"
-    bold_name = "ERPFont-Bold"
-    italic_name = "ERPFont-Italic"
-
-    if regular_name in pdfmetrics.getRegisteredFontNames():
-        return regular_name, bold_name, italic_name
-
-    font_candidates = [
-        (
-            r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
-            r"C:\Windows\Fonts\ariali.ttf",
-        ),
-        (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-        ),
-    ]
-
-    for reg_path, bold_path, ital_path in font_candidates:
-        if os.path.exists(reg_path) and os.path.exists(bold_path):
-            try:
-                pdfmetrics.registerFont(TTFont(regular_name, reg_path))
-                pdfmetrics.registerFont(TTFont(bold_name, bold_path))
-                if os.path.exists(ital_path):
-                    pdfmetrics.registerFont(TTFont(italic_name, ital_path))
-                else:
-                    pdfmetrics.registerFont(TTFont(italic_name, reg_path))
-                return regular_name, bold_name, italic_name
-            except Exception:
-                pass
-
-    return "Helvetica", "Helvetica-Bold", "Helvetica-Oblique"
+    fonts = register_unicode_fonts()
+    return fonts.regular, fonts.bold, fonts.italic
 
 
 def format_decimal_currency(val: Optional[Decimal | float | int]) -> str:
-    """Decimal değeri kurumsal para formatında (Örn: 1,500.50 TL) biçimlendirir."""
+    """Decimal değeri Türkçe para formatında biçimlendirir (Örn: 1.500,50 ₺)."""
     dec_val = to_decimal(val)
-    return f"{dec_val:,.2f} TL"
+    en = f"{dec_val:,.2f}"  # 1,500.50
+    tr = en.translate(str.maketrans({",": ".", ".": ","}))
+    return f"{tr} ₺"
 
 
 def _build_corporate_styles():
@@ -434,8 +403,8 @@ def build_toros_work_order_pdf_bytes(work_order: models.WorkOrder) -> io.BytesIO
                 Paragraph("-", st["cell"]),
                 Paragraph("Henüz yedek parça veya işçilik kalemi eklenmemiştir.", st["cell"]),
                 Paragraph("0.00", st["cell"]),
-                Paragraph("0.00 TL", st["cell"]),
-                Paragraph("0.00 TL", st["cell"]),
+                Paragraph(format_decimal_currency(0), st["cell"]),
+                Paragraph(format_decimal_currency(0), st["cell"]),
             ]
         )
 
@@ -806,8 +775,8 @@ def build_onpar_sales_receipt_pdf_bytes(
                 Paragraph("-", st["cell"]),
                 Paragraph("Kayıtlı satış kalemi bulunamadı.", st["cell"]),
                 Paragraph("0", st["cell"]),
-                Paragraph("0.00 TL", st["cell"]),
-                Paragraph("0.00 TL", st["cell"]),
+                Paragraph(format_decimal_currency(0), st["cell"]),
+                Paragraph(format_decimal_currency(0), st["cell"]),
             ]
         )
 

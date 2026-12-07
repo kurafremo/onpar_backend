@@ -47,6 +47,7 @@ from schemas.toros import (
     WorkOrderItemResponse,
     WorkOrderCreate,
     WorkOrderStatusUpdate,
+    WorkOrderUpdate,
     WorkOrderPaymentCreate,
     WorkOrderPaymentResponse,
     WorkOrderResponse,
@@ -745,6 +746,30 @@ def delete_toros_customer(
     if not tc:
         raise HTTPException(status_code=404, detail="Toros servis müşterisi bulunamadı.")
 
+    # Cari bütünlüğü: bakiyesi kapanmamış veya açık iş emri olan müşteri arşivlenmez
+    # (aksi halde borç/alacak ve aktif araç kabulü sahipsiz kalır).
+    if to_decimal(tc.balance) != Decimal("0.00"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Müşterinin {to_decimal(tc.balance)} TL açık cari bakiyesi var. "
+                "Önce tahsilat/mahsup ile bakiyeyi kapatın."
+            ),
+        )
+    open_wo = (
+        db.query(models.WorkOrder)
+        .filter(
+            models.WorkOrder.toros_customer_id == tc.id,
+            models.WorkOrder.status.notin_(["CLOSED", "CANCELLED"]),
+        )
+        .count()
+    )
+    if open_wo:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Müşterinin {open_wo} açık iş emri var. Önce iş emirlerini kapatın veya iptal edin.",
+        )
+
     now = get_utc_now()
     tc.is_deleted = True
     tc.deleted_at = now
@@ -1337,6 +1362,29 @@ def create_work_order(
         db.add(vehicle)
         db.flush()
     else:
+        # ÇİFT KAYIT KORUMASI: Aynı plakaya son 2 dakika içinde açılmış ve hâlâ açık bir iş emri varsa
+        # (çift tıklama, ağ yeniden denemesi, iki bilgisayardan aynı anda kabul) ikinci kaydı açma.
+        recent_open = (
+            db.query(models.WorkOrder)
+            .filter(
+                models.WorkOrder.vehicle_id == vehicle.id,
+                models.WorkOrder.status.notin_(["CLOSED", "CANCELLED"]),
+            )
+            .order_by(models.WorkOrder.id.desc())
+            .first()
+        )
+        if recent_open is not None and recent_open.created_at is not None:
+            created = recent_open.created_at
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=now.tzinfo)
+            if (now - created).total_seconds() < 120:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Bu plakaya az önce İş Emri #{recent_open.order_number} açıldı. "
+                        "Çift kayıt oluşmaması için yeni iş emri açılmadı; mevcut iş emrini kullanın."
+                    ),
+                )
         if wo_in.mileage_in is not None and wo_in.mileage_in > (vehicle.last_km or 0):
             vehicle.last_km = wo_in.mileage_in
         if wo_in.vehicle_brand and wo_in.vehicle_brand.strip():
@@ -1607,7 +1655,7 @@ def remove_work_order_item(
     current_user: models.User = Depends(get_current_user),
 ):
     """İş emrinden kalem siler; PART ise stoğu On-Par'a iade eder."""
-    wo = db.query(models.WorkOrder).filter(models.WorkOrder.id == work_order_id).first()
+    wo = db.query(models.WorkOrder).filter(models.WorkOrder.id == work_order_id).with_for_update().first()
     if not wo:
         raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
     if wo.status in ("CLOSED", "CANCELLED"):
@@ -1636,13 +1684,317 @@ def remove_work_order_item(
                 details=f"İş Emri #{wo.order_number} kalemi silindi. {item.quantity} adet stok geri yüklendi ({old_stock} -> {part.stock_quantity}).",
             ))
 
+    # Bu kaleme bağlı TOROS_VIRMAN satış defteri kaydı varsa (iş emri daha önce kapatılıp
+    # yeniden açıldıysa) arşivle: stok iade edildiği için satış defterinde "hayalet" satış kalmasın.
+    voided_sales = _void_virman_sales_for_items(db, wo, [item.id], current_user.id, "Kalem silindi")
+
     db.delete(item)
     db.flush()
 
     db.refresh(wo)
     recalculate_work_order_totals(wo)
+    # Tahsilat yapılmışsa bekleyen virmanları yeni parça tutarına göre uzlaştır (idempotent)
+    if to_decimal(wo.paid_amount) > Decimal("0.00"):
+        _reconcile_work_order_intercompany_and_sales(
+            db, wo, wo.last_payment_method or "Nakit", current_user.id, get_utc_now()
+        )
     db.commit()
-    return {"status": "success", "message": "Kalem başarıyla silindi ve stok senkronize edildi."}
+    return {
+        "status": "success",
+        "message": "Kalem başarıyla silindi ve stok senkronize edildi.",
+        "voided_virman_sales": voided_sales,
+    }
+
+
+def _void_virman_sales_for_items(
+    db: Session,
+    wo: models.WorkOrder,
+    item_ids: List[int],
+    user_id: Optional[int],
+    reason: str,
+) -> int:
+    """Verilen iş emri kalemlerine bağlı TOROS_VIRMAN satış kayıtlarını soft-delete eder.
+
+    Stok/kasa oynatmaz (TOROS_VIRMAN kaydı zaten stok ve kasa hareketi üretmez).
+    """
+    if not item_ids:
+        return 0
+    rows = (
+        db.query(models.SaleRecord)
+        .filter(
+            models.SaleRecord.work_order_id == wo.id,
+            models.SaleRecord.work_order_item_id.in_(item_ids),
+            models.SaleRecord.sale_type == "TOROS_VIRMAN",
+            models.SaleRecord.is_deleted == False,
+        )
+        .with_for_update()
+        .all()
+    )
+    now = get_utc_now()
+    for s in rows:
+        s.is_deleted = True
+        s.deleted_at = now
+        db.add(models.AuditLog(
+            user_id=user_id,
+            action="TOROS_VIRMAN_SALE_VOIDED",
+            entity_name="sale_records",
+            entity_id=s.id,
+            details=f"İş Emri #{wo.order_number} TOROS_VIRMAN satışı arşivlendi ({reason}).",
+            created_at=now,
+        ))
+    return len(rows)
+
+
+@toros_router.put("/api/toros/work-orders/{work_order_id}", response_model=WorkOrderDetailResponse)
+@toros_router.put("/api/toros/work-orders/{work_order_id}/", response_model=WorkOrderDetailResponse)
+@toros_router.put("/toros/work-orders/{work_order_id}", response_model=WorkOrderDetailResponse)
+@toros_router.put("/toros/work-orders/{work_order_id}/", response_model=WorkOrderDetailResponse)
+@toros_router.patch("/api/toros/work-orders/{work_order_id}", response_model=WorkOrderDetailResponse)
+@toros_router.patch("/toros/work-orders/{work_order_id}", response_model=WorkOrderDetailResponse)
+def update_work_order_details(
+    work_order_id: int,
+    upd: WorkOrderUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """İş emri / servis geçmişi kaydını düzenler (şikayet, teşhis, KM, teslim eden, tahmini teslim...).
+
+    Finansal alanlar (kalem, iskonto, tahsilat) burada değişmez; kasa/stok etkilenmez.
+    Kapanmış (CLOSED) servis kaydını yalnız Yönetici/Patron düzenleyebilir.
+    """
+    wo = (
+        db.query(models.WorkOrder)
+        .filter(models.WorkOrder.id == work_order_id)
+        .with_for_update()
+        .first()
+    )
+    if not wo:
+        raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
+    is_admin = (current_user.role or "").lower() in ("admin", "patron")
+    if wo.status == "CANCELLED":
+        raise HTTPException(status_code=400, detail="İptal edilmiş iş emri düzenlenemez.")
+    if wo.status == "CLOSED" and not is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Teslim edilmiş servis kaydını yalnızca Yönetici/Patron düzenleyebilir.",
+        )
+
+    data = upd.model_dump(exclude_unset=True)
+    changed: List[str] = []
+
+    def _set_text(field: str, attr: Optional[str] = None):
+        if field in data:
+            raw = data[field]
+            val = raw.strip() if isinstance(raw, str) else raw
+            setattr(wo, attr or field, val if val not in ("",) else None)
+            changed.append(field)
+
+    _set_text("complaint")
+    if "complaint" in data:
+        wo.complaints = wo.complaint
+    for f in (
+        "diagnosis",
+        "intake_notes",
+        "fuel_level",
+        "delivered_by_name",
+        "delivered_by_phone",
+        "guest_customer_name",
+        "guest_customer_phone",
+        "service_type",
+    ):
+        _set_text(f)
+
+    if "mileage_in" in data:
+        wo.mileage_in = data["mileage_in"]
+        changed.append("mileage_in")
+        if wo.vehicle and data["mileage_in"] and data["mileage_in"] > (wo.vehicle.last_km or 0):
+            wo.vehicle.last_km = data["mileage_in"]
+    if "priority" in data and data["priority"]:
+        prio = data["priority"].strip().upper()
+        if prio in ("NORMAL", "URGENT"):
+            wo.priority = prio
+            changed.append("priority")
+    if "estimated_delivery_at" in data:
+        wo.estimated_delivery_at = data["estimated_delivery_at"]
+        changed.append("estimated_delivery_at")
+    if "estimated_cost" in data:
+        wo.estimated_cost = (
+            to_decimal(data["estimated_cost"]) if data["estimated_cost"] is not None else None
+        )
+        changed.append("estimated_cost")
+    if "assigned_mechanic_id" in data and data["assigned_mechanic_id"] is not None:
+        mech = db.query(models.User).filter(models.User.id == data["assigned_mechanic_id"]).first()
+        if not mech:
+            raise HTTPException(status_code=404, detail="Atanmak istenen usta bulunamadı.")
+        wo.assigned_mechanic_id = mech.id
+        changed.append("assigned_mechanic_id")
+    if "created_at" in data and data["created_at"] is not None:
+        if not is_admin:
+            raise HTTPException(
+                status_code=403, detail="Servis giriş tarihini yalnızca Yönetici/Patron düzeltebilir."
+            )
+        wo.created_at = data["created_at"]
+        changed.append("created_at")
+
+    if not changed:
+        return _enrich_work_order(wo, include_items=True)
+
+    now = get_utc_now()
+    wo.updated_at = now
+    db.add(models.AuditLog(
+        user_id=current_user.id,
+        action="WORK_ORDER_UPDATED",
+        entity_name="work_orders",
+        entity_id=wo.id,
+        details=f"İş Emri #{wo.order_number} düzenlendi: {', '.join(changed)}",
+        created_at=now,
+    ))
+    db.commit()
+    db.refresh(wo)
+    return _enrich_work_order(wo, include_items=True)
+
+
+@toros_router.delete("/api/toros/work-orders/{work_order_id}")
+@toros_router.delete("/api/toros/work-orders/{work_order_id}/")
+@toros_router.delete("/toros/work-orders/{work_order_id}")
+@toros_router.delete("/toros/work-orders/{work_order_id}/")
+def delete_work_order(
+    work_order_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    """İş emri / servis geçmişi kaydını kalıcı siler (yalnız Yönetici/Patron).
+
+    Güvenlik kuralları (çift kayıt / kayıp hareket olmaması için):
+    - Tahsilat alınmış veya açık hesaba yazılmış kayıt silinemez (kasa/cari bütünlüğü).
+    - Stoktan düşülmüş PART kalemleri OnPar stoğuna tek transaction'da iade edilir.
+    - Bekleyen virmanlar iptal, TOROS_VIRMAN satış kayıtları arşivlenir.
+    """
+    wo = (
+        db.query(models.WorkOrder)
+        .filter(models.WorkOrder.id == work_order_id)
+        .with_for_update()
+        .first()
+    )
+    if not wo:
+        raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
+    if to_decimal(wo.paid_amount) > Decimal("0.00") or wo.payment_status == "ON_ACCOUNT":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Tahsilat alınmış veya açık hesaba aktarılmış iş emri silinemez. "
+                "Kasa ve cari hareketlerinin bütünlüğü için kaydı düzenleyin veya iade/iptal işlemi yapın."
+            ),
+        )
+    settled = (
+        db.query(models.Intercompany_Transaction)
+        .filter(
+            models.Intercompany_Transaction.work_order_id == wo.id,
+            models.Intercompany_Transaction.status == "SETTLED",
+        )
+        .count()
+    )
+    if settled:
+        raise HTTPException(
+            status_code=400,
+            detail="Mahsuplaşması tamamlanmış virmanı olan iş emri silinemez.",
+        )
+
+    now = get_utc_now()
+    restored = 0
+    deducted = sorted(
+        [
+            it
+            for it in (wo.items or [])
+            if it.item_type == "PART" and it.stock_deducted and (it.spare_part_id or it.product_id)
+        ],
+        key=lambda it: it.spare_part_id or it.product_id or 0,
+    )
+    for it in deducted:
+        ref_pid = it.spare_part_id or it.product_id
+        part = (
+            db.query(models.SparePart)
+            .filter(models.SparePart.id == ref_pid)
+            .with_for_update()
+            .first()
+        )
+        if part:
+            qty = int(to_decimal(it.quantity))
+            old_stock = part.stock_quantity
+            part.stock_quantity = old_stock + qty
+            part.updated_at = now
+            restored += qty
+            db.add(models.AuditLog(
+                user_id=current_user.id,
+                action="INTERNAL_USAGE_REVERTED",
+                entity_name="spare_parts",
+                entity_id=part.id,
+                details=(
+                    f"İş Emri #{wo.order_number} SİLİNDİ. {qty} adet stok OnPar'a iade edildi "
+                    f"({old_stock} -> {part.stock_quantity})."
+                ),
+                created_at=now,
+            ))
+        it.stock_deducted = False
+
+    item_ids = [it.id for it in (wo.items or [])]
+    voided = _void_virman_sales_for_items(db, wo, item_ids, current_user.id, "İş emri silindi")
+    # Kalem bağı olmayan eski TOROS_VIRMAN kayıtları da arşivlensin
+    for s in (
+        db.query(models.SaleRecord)
+        .filter(
+            models.SaleRecord.work_order_id == wo.id,
+            models.SaleRecord.sale_type == "TOROS_VIRMAN",
+            models.SaleRecord.is_deleted == False,
+        )
+        .all()
+    ):
+        s.is_deleted = True
+        s.deleted_at = now
+        voided += 1
+
+    for vtx in (
+        db.query(models.Intercompany_Transaction)
+        .filter(models.Intercompany_Transaction.work_order_id == wo.id)
+        .with_for_update()
+        .all()
+    ):
+        if vtx.status == "PENDING_SETTLEMENT":
+            vtx.status = "CANCELLED"
+            vtx.updated_at = now
+        vtx.work_order_id = None
+
+    for s in db.query(models.SaleRecord).filter(models.SaleRecord.work_order_id == wo.id).all():
+        s.work_order_id = None
+        s.work_order_item_id = None
+    for t in (
+        db.query(models.TorosCustomerTransaction)
+        .filter(models.TorosCustomerTransaction.work_order_id == wo.id)
+        .all()
+    ):
+        t.work_order_id = None
+
+    order_number = wo.order_number
+    plate = wo.vehicle_plate
+    db.add(models.AuditLog(
+        user_id=current_user.id,
+        action="WORK_ORDER_DELETED",
+        entity_name="work_orders",
+        entity_id=wo.id,
+        details=(
+            f"İş Emri #{order_number} ({plate or '-'}) silindi. "
+            f"İade edilen stok: {restored} adet, arşivlenen virman satışı: {voided}."
+        ),
+        created_at=now,
+    ))
+    db.delete(wo)
+    db.commit()
+    return {
+        "status": "success",
+        "message": f"İş Emri #{order_number} silindi.",
+        "restored_stock_units": restored,
+        "voided_virman_sales": voided,
+    }
 
 
 # ==============================================================================
@@ -1770,6 +2122,24 @@ def update_work_order_status(
         _reconcile_work_order_intercompany_and_sales(
             db, wo, wo.last_payment_method or "Nakit", current_user.id, now
         )
+
+    # YANLIŞLIKLA "TESLİM EDİLDİ" GERİ ALMA: Kapanış damgası temizlenir. Kasa, stok, cari ve
+    # TOROS_VIRMAN satış kayıtlarına DOKUNULMAZ (tahsilat gerçekten alındı); yeniden kapatıldığında
+    # uzlaştırıcı ve satış defteri senkronu idempotent olduğundan hiçbir hareket ikinci kez yazılmaz.
+    if old_status == "CLOSED" and new_status != "CLOSED":
+        wo.closed_at = None
+        wo.closed_by_user_id = None
+        db.add(models.AuditLog(
+            user_id=current_user.id,
+            action="WORK_ORDER_REOPENED",
+            entity_name="work_orders",
+            entity_id=wo.id,
+            details=(
+                f"İş Emri #{wo.order_number} teslim durumu geri alındı ({old_status} -> {new_status}). "
+                f"Kasa/stok/cari hareketleri korunarak yeniden açıldı."
+            ),
+            created_at=now,
+        ))
 
     wo.updated_at = now
 

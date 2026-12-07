@@ -19,6 +19,13 @@ from reportlab.platypus import (
     HRFlowable
 )
 import models
+from services.pdf_fonts import (
+    FONT_BOLD,
+    FONT_ITALIC,
+    FONT_REGULAR,
+    register_unicode_fonts,
+)
+from services.pdf_generator import format_decimal_currency as _tl
 
 
 def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
@@ -27,6 +34,8 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     araç, müşteri, parça ve işçilik detaylarını dökümleyen A4 PDF üretir.
     Dönüş: io.BytesIO byte stream.
     """
+    # Türkçe glifli Unicode TTF (Helvetica'ya asla düşmez)
+    register_unicode_fonts()
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,
@@ -49,7 +58,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     title_style = ParagraphStyle(
         'DocTitle',
         parent=styles['Normal'],
-        fontName='Helvetica-Bold',
+        fontName=FONT_BOLD,
         fontSize=18,
         leading=22,
         textColor=navy_color
@@ -58,7 +67,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     subtitle_style = ParagraphStyle(
         'DocSubtitle',
         parent=styles['Normal'],
-        fontName='Helvetica',
+        fontName=FONT_REGULAR,
         fontSize=9,
         leading=12,
         textColor=orange_color
@@ -67,7 +76,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     header_right_style = ParagraphStyle(
         'HeaderRight',
         parent=styles['Normal'],
-        fontName='Helvetica-Bold',
+        fontName=FONT_BOLD,
         fontSize=11,
         leading=14,
         alignment=2,  # Sağa yaslı
@@ -77,7 +86,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     header_right_sub = ParagraphStyle(
         'HeaderRightSub',
         parent=styles['Normal'],
-        fontName='Helvetica',
+        fontName=FONT_REGULAR,
         fontSize=9,
         leading=12,
         alignment=2,
@@ -87,7 +96,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     section_heading = ParagraphStyle(
         'SectionHeading',
         parent=styles['Normal'],
-        fontName='Helvetica-Bold',
+        fontName=FONT_BOLD,
         fontSize=11,
         leading=14,
         textColor=navy_color
@@ -96,7 +105,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     cell_style = ParagraphStyle(
         'Cell',
         parent=styles['Normal'],
-        fontName='Helvetica',
+        fontName=FONT_REGULAR,
         fontSize=8.5,
         leading=11,
         textColor=slate_dark
@@ -105,7 +114,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     cell_bold = ParagraphStyle(
         'CellBold',
         parent=styles['Normal'],
-        fontName='Helvetica-Bold',
+        fontName=FONT_BOLD,
         fontSize=8.5,
         leading=11,
         textColor=navy_color
@@ -114,7 +123,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     table_header_style = ParagraphStyle(
         'TableHeader',
         parent=styles['Normal'],
-        fontName='Helvetica-Bold',
+        fontName=FONT_BOLD,
         fontSize=9,
         leading=12,
         textColor=colors.white
@@ -238,8 +247,8 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
             Paragraph(f"<b>{type_badge}</b>", cell_bold if item.item_type == "PART" else cell_style),
             Paragraph(desc, cell_style),
             Paragraph(f"{item.quantity:.1f}", cell_style),
-            Paragraph(f"{item.unit_price:,.2f} TL", cell_style),
-            Paragraph(f"{item.total_price:,.2f} TL", cell_bold),
+            Paragraph(_tl(item.unit_price), cell_style),
+            Paragraph(_tl(item.total_price), cell_bold),
         ])
 
     if len(work_order.items) == 0:
@@ -249,7 +258,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
             Paragraph("İş emrine henüz harcama kalemi girilmemiş.", cell_style),
             Paragraph("-", cell_style),
             Paragraph("-", cell_style),
-            Paragraph("0.00 TL", cell_style),
+            Paragraph(_tl(0), cell_style),
         ])
 
     items_table = Table(
@@ -286,19 +295,19 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
     grand_total = raw_grand if raw_grand > 0 else max(0.0, subtotal)
 
     totals_data = [
-        [Paragraph("Yedek Parça Toplamı:", cell_style), Paragraph(f"{parts_tot:,.2f} TL", cell_bold)],
-        [Paragraph("İşçilik Toplamı:", cell_style), Paragraph(f"{labor_tot:,.2f} TL", cell_bold)],
+        [Paragraph("Yedek Parça Toplamı:", cell_style), Paragraph(_tl(parts_tot), cell_bold)],
+        [Paragraph("İşçilik Toplamı:", cell_style), Paragraph(_tl(labor_tot), cell_bold)],
     ]
 
     if discount > 0:
         totals_data.append([
             Paragraph("Uygulanan İskonto:", cell_style),
-            Paragraph(f"-{discount:,.2f} TL", cell_bold)
+            Paragraph("-" + _tl(discount), cell_bold)
         ])
 
     totals_data.append([
-        Paragraph("<b>GENEL TOPLAM:</b>", ParagraphStyle('GT', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=12, textColor=orange_color)),
-        Paragraph(f"<b>{grand_total:,.2f} TL</b>", ParagraphStyle('GTV', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=13, textColor=navy_color))
+        Paragraph("<b>GENEL TOPLAM:</b>", ParagraphStyle('GT', parent=styles['Normal'], fontName=FONT_BOLD, fontSize=12, textColor=orange_color)),
+        Paragraph(f"<b>{_tl(grand_total)}</b>", ParagraphStyle('GTV', parent=styles['Normal'], fontName=FONT_BOLD, fontSize=13, textColor=navy_color))
     ])
 
     totals_table = Table(totals_data, colWidths=[40 * mm, 35 * mm])
@@ -316,7 +325,7 @@ def generate_work_order_invoice_pdf(work_order: models.WorkOrder) -> io.BytesIO:
             Paragraph(
                 "<i>* Parça değişimleri On-Par stok takip sistemi güvencesiyle yapılmıştır.<br/>"
                 "* Bu belge yetkili servis iş emri dökümü olup resmi tahsilat yerine geçer.</i>",
-                ParagraphStyle('Note', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=7.5, textColor=colors.HexColor("#64748B"))
+                ParagraphStyle('Note', parent=styles['Normal'], fontName=FONT_ITALIC, fontSize=7.5, textColor=colors.HexColor("#64748B"))
             ),
             totals_table
         ]

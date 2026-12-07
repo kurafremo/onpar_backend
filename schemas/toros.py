@@ -378,6 +378,27 @@ class WorkOrderCreate(BaseModel):
         return self
 
 
+class WorkOrderUpdate(BaseModel):
+    """İş emri / servis geçmişi kaydı düzenleme (finansal olmayan alanlar). Tüm alanlar opsiyonel."""
+    complaint: Optional[str] = Field(None, max_length=4000)
+    diagnosis: Optional[str] = Field(None, max_length=4000)
+    intake_notes: Optional[str] = Field(None, max_length=4000)
+    mileage_in: Optional[int] = Field(None, ge=0, le=5_000_000)
+    service_type: Optional[str] = Field(None, max_length=50)
+    priority: Optional[str] = Field(None, description="NORMAL veya URGENT")
+    fuel_level: Optional[str] = Field(None, max_length=30)
+    delivered_by_name: Optional[str] = Field(None, max_length=150)
+    delivered_by_phone: Optional[str] = Field(None, max_length=30)
+    estimated_delivery_at: Optional[datetime] = None
+    estimated_cost: Optional[float] = Field(None, ge=0, le=10_000_000)
+    assigned_mechanic_id: Optional[int] = None
+    guest_customer_name: Optional[str] = Field(None, max_length=150)
+    guest_customer_phone: Optional[str] = Field(None, max_length=30)
+    created_at: Optional[datetime] = Field(
+        None, description="Servis giriş tarihi düzeltmesi (yalnız Yönetici/Patron)"
+    )
+
+
 class WorkOrderStatusUpdate(BaseModel):
     status: WorkOrderStatus = Field(..., description="Yeni Durum")
     diagnosis: Optional[str] = Field(None, description="Usta Teşhisi / Tamir Raporu")
