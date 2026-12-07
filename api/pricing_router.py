@@ -8,7 +8,9 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime, timezone
 
+from decimal import Decimal
 import models
+from models import to_decimal
 from database import get_db
 from api.deps import get_current_user, require_admin
 from schemas.pricing import (
@@ -16,7 +18,8 @@ from schemas.pricing import (
     OpportunityProductResponse,
     ApprovalActionRequest,
     OpportunityActionRequest,
-    AgentStatusResponse
+    AgentStatusResponse,
+    SparePartApprovalItem
 )
 from services.scheduler import agent_scheduler
 
@@ -39,11 +42,16 @@ def get_pending_approvals(
     current_user: models.User = Depends(require_admin)
 ):
     """
-    %15 kuralına takılan ve Patron/Yönetici onayı bekleyen fiyat değişikliklerini listeler.
+    %15 kuralına takılan, Patron/Yönetici onayı bekleyen ('PENDING') ve
+    fiyatı bulunamayan ('NOT_FOUND') kayıtları listeler.
     """
     query = db.query(models.PendingPriceApproval)
     if status_filter:
-        query = query.filter(models.PendingPriceApproval.status == status_filter.upper())
+        upper_filter = status_filter.upper()
+        if upper_filter == "PENDING":
+            query = query.filter(models.PendingPriceApproval.status.in_(["PENDING", "NOT_FOUND"]))
+        elif upper_filter != "ALL":
+            query = query.filter(models.PendingPriceApproval.status == upper_filter)
     
     return query.order_by(models.PendingPriceApproval.created_at.desc()).all()
 
@@ -60,11 +68,30 @@ def take_approval_action(
     Patron onay masası: Değişimi onayla ('APPROVE') veya reddet ('REJECT').
     Onaylanırsa yedek parçanın ana alış (ve istenirse satış) fiyatı güvenle güncellenir.
     """
-    approval = db.query(models.PendingPriceApproval).filter(models.PendingPriceApproval.id == approval_id).first()
+    approval = (
+        db.query(models.PendingPriceApproval)
+        .filter(models.PendingPriceApproval.id == approval_id)
+        .with_for_update()
+        .first()
+    )
     if not approval:
         raise HTTPException(status_code=404, detail="Fiyat onay kaydı bulunamadı.")
 
-    part = db.query(models.SparePart).filter(models.SparePart.id == approval.spare_part_id).first()
+    if approval.status in ("APPROVED", "REJECTED"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Bu fiyat onay kaydı zaten işlenmiş ({approval.status}).",
+        )
+
+    part = (
+        db.query(models.SparePart)
+        .filter(
+            models.SparePart.id == approval.spare_part_id,
+            models.SparePart.is_deleted == False,
+        )
+        .with_for_update()
+        .first()
+    )
     if not part:
         raise HTTPException(status_code=404, detail="İlgili yedek parça bulunamadı.")
 
@@ -72,17 +99,25 @@ def take_approval_action(
     now = get_utc_now()
 
     if action_type == "APPROVE":
-        old_price = part.buy_price
-        part.buy_price = approval.market_price
+        if approval.status == "NOT_FOUND" or to_decimal(approval.market_price) <= Decimal("0.00"):
+            raise HTTPException(
+                status_code=400,
+                detail="Fiyatı bulunamayan (NOT_FOUND / 0 TL) kayıt onaylanamaz; lütfen reddedin veya manuel fiyat girin.",
+            )
+        old_price = to_decimal(part.buy_price)
+        part.buy_price = to_decimal(approval.market_price)
+        part.needs_manual_review = False
+        part.proposed_buy_price = None
         part.updated_at = now
 
         # Satış fiyatı özelleştirmesi
         if action_in.custom_sell_price is not None and action_in.custom_sell_price > 0:
-            part.sell_price = action_in.custom_sell_price
-        elif action_in.apply_to_sell_price and old_price > 0:
+            part.sell_price = to_decimal(action_in.custom_sell_price)
+        elif action_in.apply_to_sell_price and old_price > Decimal("0.00"):
             # Mevcut kar marjını koruyarak satış fiyatını otomatik güncelle
-            markup = part.sell_price / old_price if old_price > 0 else 1.3
-            part.sell_price = round(part.buy_price * markup, 2)
+            cur_sell = to_decimal(part.sell_price)
+            markup = (cur_sell / old_price) if old_price > Decimal("0.00") else Decimal("1.30")
+            part.sell_price = to_decimal(part.buy_price * markup)
 
         approval.status = "APPROVED"
         approval.reviewed_by = current_user.id
@@ -111,6 +146,9 @@ def take_approval_action(
         approval.reviewed_by = current_user.id
         approval.reviewed_at = now
         approval.note = f"{approval.note or ''} | Patron ({current_user.username}) tarafından REDDEDİLDİ: {action_in.note or ''}"
+        part.needs_manual_review = False
+        part.proposed_buy_price = None
+        part.updated_at = now
 
         db.add(models.AuditLog(
             user_id=current_user.id,
@@ -125,6 +163,160 @@ def take_approval_action(
 
     else:
         raise HTTPException(status_code=400, detail="Geçersiz işlem. 'APPROVE' veya 'REJECT' kullanınız.")
+
+
+# =====================================================================
+# 1.1 ZERO-TOUCH YEDEK PARÇA MANUEL FİYAT ONAY MASASI
+# =====================================================================
+
+@pricing_router.get("/api/spare-parts/pending-approvals", response_model=List[SparePartApprovalItem])
+@pricing_router.get("/spare-parts/pending-approvals", response_model=List[SparePartApprovalItem])
+def get_spare_parts_pending_approvals(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
+):
+    """
+    Zero-Touch Onay Masası: needs_manual_review == True olan tüm yedek parçaları listeler.
+    """
+    return (
+        db.query(models.SparePart)
+        .filter(
+            models.SparePart.is_deleted == False,
+            models.SparePart.needs_manual_review == True
+        )
+        .order_by(models.SparePart.updated_at.desc())
+        .all()
+    )
+
+
+@pricing_router.post("/api/spare-parts/approve-price/{part_id}")
+@pricing_router.post("/spare-parts/approve-price/{part_id}")
+def approve_proposed_price(
+    part_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
+):
+    """
+    Önerilen alış fiyatını kabul eder:
+    - buy_price = proposed_buy_price
+    - needs_manual_review = False
+    - proposed_buy_price temizlenir
+    - Satış fiyatını kar marjını koruyarak günceller
+    """
+    part = db.query(models.SparePart).filter(
+        models.SparePart.id == part_id,
+        models.SparePart.is_deleted == False
+    ).first()
+    if not part:
+        raise HTTPException(status_code=404, detail="Yedek parça bulunamadı.")
+
+    if part.proposed_buy_price is None or part.proposed_buy_price <= 0:
+        raise HTTPException(status_code=400, detail="Onaylanacak geçerli bir önerilen fiyat (proposed_buy_price) bulunamadı.")
+
+    old_price = to_decimal(part.buy_price)
+    new_price = to_decimal(part.proposed_buy_price)
+    cur_sell = to_decimal(part.sell_price)
+
+    part.buy_price = new_price
+    part.needs_manual_review = False
+    part.proposed_buy_price = None
+
+    if old_price > Decimal("0.00") and cur_sell > Decimal("0.00"):
+        markup = cur_sell / old_price
+        part.sell_price = to_decimal(new_price * markup)
+    elif cur_sell <= Decimal("0.00"):
+        part.sell_price = to_decimal(new_price * Decimal("1.30"))
+
+    now = get_utc_now()
+    part.updated_at = now
+
+    pending_appr = (
+        db.query(models.PendingPriceApproval)
+        .filter(
+            models.PendingPriceApproval.spare_part_id == part.id,
+            models.PendingPriceApproval.status == "PENDING"
+        )
+        .first()
+    )
+    if pending_appr:
+        pending_appr.status = "APPROVED"
+        pending_appr.reviewed_by = current_user.id
+        pending_appr.reviewed_at = now
+
+    db.add(models.AuditLog(
+        user_id=current_user.id,
+        action="PROPOSED_PRICE_APPROVED",
+        entity_name="spare_parts",
+        entity_id=part.id,
+        details=f"Önerilen fiyat onaylandı: {old_price} TL -> {new_price} TL (Satış: {part.sell_price} TL)"
+    ))
+    db.commit()
+
+    return {
+        "status": "success",
+        "message": f"Fiyat başarıyla onaylandı: {new_price} TL",
+        "part_id": part.id,
+        "buy_price": part.buy_price,
+        "sell_price": part.sell_price,
+        "needs_manual_review": part.needs_manual_review
+    }
+
+
+@pricing_router.post("/api/spare-parts/reject-price/{part_id}")
+@pricing_router.post("/spare-parts/reject-price/{part_id}")
+def reject_proposed_price(
+    part_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
+):
+    """
+    Önerilen alış fiyatını reddeder:
+    - proposed_buy_price = None
+    - needs_manual_review = False
+    - buy_price DEĞİŞMEZ
+    """
+    part = db.query(models.SparePart).filter(
+        models.SparePart.id == part_id,
+        models.SparePart.is_deleted == False
+    ).first()
+    if not part:
+        raise HTTPException(status_code=404, detail="Yedek parça bulunamadı.")
+
+    rejected_price = part.proposed_buy_price
+    part.proposed_buy_price = None
+    part.needs_manual_review = False
+    now = get_utc_now()
+    part.updated_at = now
+
+    pending_appr = (
+        db.query(models.PendingPriceApproval)
+        .filter(
+            models.PendingPriceApproval.spare_part_id == part.id,
+            models.PendingPriceApproval.status == "PENDING"
+        )
+        .first()
+    )
+    if pending_appr:
+        pending_appr.status = "REJECTED"
+        pending_appr.reviewed_by = current_user.id
+        pending_appr.reviewed_at = now
+
+    db.add(models.AuditLog(
+        user_id=current_user.id,
+        action="PROPOSED_PRICE_REJECTED",
+        entity_name="spare_parts",
+        entity_id=part.id,
+        details=f"Önerilen fiyat ({rejected_price} TL) reddedildi ve temizlendi."
+    ))
+    db.commit()
+
+    return {
+        "status": "success",
+        "message": "Önerilen fiyat reddedildi ve temizlendi.",
+        "part_id": part.id,
+        "buy_price": part.buy_price,
+        "needs_manual_review": part.needs_manual_review
+    }
 
 
 # =====================================================================
@@ -216,11 +408,13 @@ def get_pricing_agent_status(
 @pricing_router.post("/pricing/agent/run")
 def trigger_agent_manual_run(
     background_tasks: BackgroundTasks,
+    dry_run: Optional[bool] = None,
     current_user: models.User = Depends(require_admin)
 ):
     """
     Patron veya yöneticinin mobil uygulamadan ya da web panelden
     istediği an otonom fiyat ve fırsat taramasını anında başlatmasını sağlar.
+    dry_run=true parametresi ile veritabanını değiştirmeden test taraması yapılabilir.
     """
     if agent_scheduler.is_running_task:
         return {
@@ -229,8 +423,9 @@ def trigger_agent_manual_run(
         }
 
     # Arka plan görevi olarak non-blocking başlat
-    background_tasks.add_task(agent_scheduler.execute_agent_job)
+    background_tasks.add_task(agent_scheduler.execute_agent_job, dry_run=dry_run)
+    mode_text = " [DRY-RUN MODU]" if dry_run else ""
     return {
         "status": "started",
-        "message": "Otonom Fiyat ve Fırsat Ajanı arka planda başlatıldı. Sonuçlar bildirimle iletilecektir."
+        "message": f"Otonom Fiyat ve Fırsat Ajanı arka planda başlatıldı{mode_text}. Sonuçlar bildirimle iletilecektir."
     }

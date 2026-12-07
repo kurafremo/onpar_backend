@@ -1,16 +1,34 @@
 """
 On-Par Otomotiv ERP & POS - Database Models
-Version: 4.0.0 (Enterprise B2B, Soft-Delete & Audit Log Destekli)
+Version: 4.1.0 (Faz 3 Enterprise B2B, Numeric/Decimal Finansal Hassasiyet, Toros İş Emri & Çift Kasa Virman Mimarisi)
 """
 
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Boolean, Text
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
+from sqlalchemy import Column, Integer, String, Float, Numeric, DateTime, ForeignKey, Boolean, Text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from database import Base
 from datetime import datetime, timezone
 
+
 def get_utc_now():
     return datetime.now(timezone.utc)
+
+
+def to_decimal(val: Any, default: str = "0.00") -> Decimal:
+    """
+    Finansal (parasal) değerleri yuvarlama hatası (IEEE-754 float hatası) olmadan
+    2 ondalık basamaklı Decimal (Numeric(10, 2)) tipine dönüştürür.
+    """
+    if val is None:
+        return Decimal(default)
+    if isinstance(val, Decimal):
+        return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    try:
+        return Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except Exception:
+        return Decimal(default)
 
 class User(Base):
     __tablename__ = "users"
@@ -27,6 +45,8 @@ class User(Base):
     sales = relationship("SaleRecord", back_populates="user")
     device_tokens = relationship("DeviceToken", back_populates="user", cascade="all, delete-orphan")
     audit_logs = relationship("AuditLog", back_populates="user")
+    assigned_work_orders = relationship("WorkOrder", foreign_keys="WorkOrder.assigned_mechanic_id", back_populates="assigned_mechanic")
+    closed_work_orders = relationship("WorkOrder", foreign_keys="WorkOrder.closed_by_user_id", back_populates="closed_by")
 
 
 class Supplier(Base):
@@ -34,18 +54,30 @@ class Supplier(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(150), unique=True, index=True, nullable=False)
+    contact_info = Column(String(255), nullable=True) # İletişim bilgisi
+    b2b_website = Column(String(255), nullable=True)  # B2B Tedarikçi Web Sitesi
     contact_person = Column(String(100), nullable=True)
     phone = Column(String(30), nullable=True)
     email = Column(String(100), nullable=True)
     address = Column(Text, nullable=True)
     tax_number = Column(String(20), nullable=True)  # VKN / TCKN
     tax_office = Column(String(100), nullable=True)
+    iban = Column(String(50), nullable=True)        # Banka IBAN bilgisi
+    bank_name = Column(String(100), nullable=True)   # Banka Adı
+    balance = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)  # Tedarikçiye olan toplam borcumuz (Cari Bakiye)
     note = Column(Text, nullable=True)
+    notes = Column(Text, nullable=True)
+
+    # Soft Delete Koruması
+    is_deleted = Column(Boolean, default=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+
     created_at = Column(DateTime(timezone=True), default=get_utc_now)
     updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
 
-    # Tedarikçinin parçaları
+    # Tedarikçinin parçaları ve cari hareketleri
     parts = relationship("SparePart", back_populates="supplier")
+    transactions = relationship("SupplierTransaction", back_populates="supplier", cascade="all, delete-orphan", order_by="desc(SupplierTransaction.created_at)")
 
 
 class SparePart(Base):
@@ -60,14 +92,19 @@ class SparePart(Base):
     compatible_vehicles = Column(Text, nullable=True)            # Uyumlu Araçlar (örn: Fiat Egea, Renault Megane)
     oem_code = Column(String(100), index=True, nullable=True)    # Orijinal parça numarası
     stock_quantity = Column(Integer, default=0, nullable=False)
-    buy_price = Column(Float, default=0.0, nullable=False)
-    sell_price = Column(Float, default=0.0, nullable=False)
-    location = Column(String(50), nullable=True)                 # Raf / Kutu no (Örn: A-12-3)
+    buy_price = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    sell_price = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    location = Column(String(50), index=True, nullable=True)     # Raf / Kutu no (Örn: A-12-3)
     min_stock_alert = Column(Integer, default=5, nullable=False) # Kritik stok eşiği
         
-    # Tedarikçi bağlantısı
-    supplier_id = Column(Integer, ForeignKey("suppliers.id", ondelete="SET NULL"), nullable=True)
+    # Tedarikçi bağlantısı (One-to-Many: One Supplier -> Many Spare Parts)
+    supplier_id = Column(Integer, ForeignKey("suppliers.id", ondelete="SET NULL"), nullable=True, index=True)
     supplier = relationship("Supplier", back_populates="parts")
+
+    @property
+    def supplier_name(self):
+        """Tedarikçinin adını frontend ve Pydantic SparePartResponse için döner"""
+        return self.supplier.name if self.supplier else None
 
     # Enterprise Soft Delete Koruması
     is_deleted = Column(Boolean, default=False, index=True)
@@ -79,12 +116,21 @@ class SparePart(Base):
     # Fırsat Ürünü Durumu
     is_opportunity = Column(Boolean, default=False, index=True)
 
+    # Zero-Touch Onay Politikası & Önerilen Fiyat (Manuel İnceleme)
+    needs_manual_review = Column(Boolean, default=False, index=True)
+    proposed_buy_price = Column(Numeric(10, 2), nullable=True)
+
     # Satış kayıtları bağlantısı
     sales = relationship("SaleRecord", back_populates="spare_part")
 
     # Fiyat Onay ve Fırsat Bağlantıları
     pending_approvals = relationship("PendingPriceApproval", back_populates="spare_part", cascade="all, delete-orphan")
     opportunities = relationship("OpportunityProduct", back_populates="spare_part")
+    work_order_items = relationship(
+        "WorkOrderItem",
+        foreign_keys="WorkOrderItem.spare_part_id",
+        back_populates="spare_part"
+    )
 
 
 class SaleRecord(Base):
@@ -94,11 +140,18 @@ class SaleRecord(Base):
     spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="SET NULL"), nullable=True)
     part_name = Column(String(200), nullable=False)
     quantity = Column(Integer, nullable=False)
-    unit_price = Column(Float, nullable=False)
-    total_price = Column(Float, nullable=False)
+    unit_price = Column(Numeric(10, 2), nullable=False)
+    unit_buy_price = Column(Numeric(10, 2), nullable=True)  # Satış anındaki maliyet anlık görüntüsü (COGS)
+    total_price = Column(Numeric(10, 2), nullable=False)
     sale_date = Column(DateTime(timezone=True), default=get_utc_now, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
-    payment_method = Column(String(30), default="Nakit")  # Nakit, Kredi Kartı, Havale/EFT, Açık Hesap
+    payment_method = Column(String(50), default="Nakit")  # Nakit, Kredi Kartı, Havale/EFT, Açık Hesap, TOROS_VIRMAN
+    sale_type = Column(String(30), default="RETAIL", nullable=False, index=True)  # 'RETAIL' veya 'TOROS_VIRMAN'
+    work_order_id = Column(Integer, ForeignKey("work_orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    work_order_item_id = Column(Integer, ForeignKey("work_order_items.id", ondelete="SET NULL"), nullable=True, index=True)
+    intercompany_tx_id = Column(Integer, ForeignKey("intercompany_transactions.id", ondelete="SET NULL"), nullable=True, index=True)
+    vehicle_plate = Column(String(20), nullable=True, index=True)
+    buyer_name = Column(String(150), nullable=True)
     note = Column(Text, nullable=True)
     customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True)
 
@@ -110,6 +163,11 @@ class SaleRecord(Base):
     spare_part = relationship("SparePart", back_populates="sales")
     user = relationship("User", back_populates="sales")
     customer = relationship("Customer", back_populates="sales")
+    work_order = relationship("WorkOrder")
+
+    @property
+    def work_order_number(self) -> Any:
+        return self.work_order.order_number if self.work_order else None
 
 
 class DeviceToken(Base):
@@ -152,8 +210,9 @@ class Customer(Base):
     tax_office = Column(String, nullable=True)
     address = Column(String, nullable=True)
         
-    # Kilit Nokta: Müşterinin bize olan toplam borcu (Veresiye bakiyesi)
-    balance = Column(Float, default=0.0) 
+    # GÖREV 3: Ayrıştırılmış Cari Bakiyeler (Tamirhane vs Yedek Parça)
+    toros_balance = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)  # Müşterinin Toros Tamirhanesine olan borcu
+    onpar_balance = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)  # Müşterinin On-Par Yedek Parçaya olan borcu
         
     notes = Column(String, nullable=True)
     is_deleted = Column(Boolean, default=False)
@@ -162,6 +221,32 @@ class Customer(Base):
     # İLİŞKİLER (Sihirli kısım)
     sales = relationship("SaleRecord", back_populates="customer")
     transactions = relationship("CustomerTransaction", back_populates="customer", cascade="all, delete-orphan")
+    vehicles = relationship("Vehicle", back_populates="customer")
+    work_orders = relationship("WorkOrder", back_populates="customer")
+
+    def __init__(self, **kwargs):
+        legacy_balance = kwargs.pop("balance", None)
+        if legacy_balance is not None and "onpar_balance" not in kwargs:
+            kwargs["onpar_balance"] = to_decimal(legacy_balance)
+        if "toros_balance" not in kwargs or kwargs["toros_balance"] is None:
+            kwargs["toros_balance"] = Decimal("0.00")
+        else:
+            kwargs["toros_balance"] = to_decimal(kwargs["toros_balance"])
+        if "onpar_balance" not in kwargs or kwargs["onpar_balance"] is None:
+            kwargs["onpar_balance"] = Decimal("0.00")
+        else:
+            kwargs["onpar_balance"] = to_decimal(kwargs["onpar_balance"])
+        super().__init__(**kwargs)
+
+    @property
+    def balance(self) -> Decimal:
+        """Toplam cari bakiye (onpar_balance + toros_balance) - Geriye dönük uyumluluk için."""
+        return to_decimal(to_decimal(self.onpar_balance) + to_decimal(self.toros_balance))
+
+    @balance.setter
+    def balance(self, value: Any):
+        """Varsayılan cari bakiye atamalarını On-Par yedek parça bakiyesine yönlendirir."""
+        self.onpar_balance = to_decimal(value)
 
 class CustomerTransaction(Base):
     __tablename__ = "customer_transactions"
@@ -173,8 +258,9 @@ class CustomerTransaction(Base):
     # 'TAHSILAT' (Usta gelip borcunu ödediğinde)
     # 'IADE' (Ürün iade edilip borçtan düşüldüğünde)
     transaction_type = Column(String, nullable=False)
+    ledger_type = Column(String(20), default="ONPAR", nullable=True)  # 'ONPAR' veya 'TOROS'
         
-    amount = Column(Float, default=0.0)
+    amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
     description = Column(String, nullable=True) # Örn: "Nakit tahsilat yapıldı" veya "Fiş No: 1234 Satış"
         
     # Eğer bu hareket bir satıştan geliyorsa satış ID'sini tutalım
@@ -184,6 +270,31 @@ class CustomerTransaction(Base):
     # İLİŞKİLER
     customer = relationship("Customer", back_populates="transactions")
     sale_record = relationship("SaleRecord")
+
+class SupplierTransaction(Base):
+    __tablename__ = "supplier_transactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    supplier_id = Column(Integer, ForeignKey("suppliers.id", ondelete="CASCADE"), nullable=False, index=True)
+
+    # 'MAL_ALIMI' (Tedarikçiden mal/fatura girişi - borcumuz artar +)
+    # 'ODEME' (Tedarikçiye tediye/ödeme yapıldı - borcumuz azalır -)
+    # 'IADE' (Parça iade edildi - borçtan düşüldü -)
+    # 'DEVIR' (Açılış/Devir bakiyesi)
+    transaction_type = Column(String(50), nullable=False, index=True)
+
+    amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    payment_method = Column(String(50), default="Nakit") # Nakit, Havale/EFT, Kredi Kartı, Çek/Senet
+    document_no = Column(String(100), nullable=True)      # Fatura/İrsaliye/Dekont No
+    description = Column(Text, nullable=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+
+    # İlişkiler
+    supplier = relationship("Supplier", back_populates="transactions")
+    user = relationship("User")
+
 
 
 # --- AI OTOMATİK FİYATLANDIRMA & GÜVENLİK DUVARI TABLOLARI ---
@@ -195,15 +306,15 @@ class PendingPriceApproval(Base):
     spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="CASCADE"), nullable=False, index=True)
     oem_code = Column(String(100), index=True, nullable=True)
     part_name = Column(String(200), nullable=False)
-    current_price = Column(Float, nullable=False)           # Sistemdeki mevcut fiyat
-    market_price = Column(Float, nullable=False)            # LLM/Scraper'ın tespit ettiği yeni fiyat
-    price_type = Column(String(20), default="buy")          # 'buy' (alış) veya 'sell' (satış)
-    change_percentage = Column(Float, nullable=False)       # % Değişim oranı (örn: +28.5)
-    source_site = Column(String(200), nullable=True)        # Verinin çekildiği site veya kaynak
-    source_url = Column(Text, nullable=True)                # Kaynak URL
-    status = Column(String(20), default="PENDING", index=True) # 'PENDING', 'APPROVED', 'REJECTED'
-    note = Column(Text, nullable=True)                      # AI veya sistem notu
-    raw_extracted_data = Column(Text, nullable=True)        # JSON string dökümü
+    current_price = Column(Numeric(10, 2), nullable=False)           # Sistemdeki mevcut fiyat
+    market_price = Column(Numeric(10, 2), nullable=False)            # LLM/Scraper'ın tespit ettiği yeni fiyat
+    price_type = Column(String(20), default="buy")                   # 'buy' (alış) veya 'sell' (satış)
+    change_percentage = Column(Numeric(10, 2), nullable=False)       # % Değişim oranı (örn: +28.5)
+    source_site = Column(String(200), nullable=True)                 # Verinin çekildiği site veya kaynak
+    source_url = Column(Text, nullable=True)                         # Kaynak URL
+    status = Column(String(20), default="PENDING", index=True)       # 'PENDING', 'APPROVED', 'REJECTED'
+    note = Column(Text, nullable=True)                               # AI veya sistem notu
+    raw_extracted_data = Column(Text, nullable=True)                 # JSON string dökümü
     created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
     reviewed_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
@@ -220,16 +331,355 @@ class OpportunityProduct(Base):
     oem_code = Column(String(100), index=True, nullable=True)
     part_name = Column(String(200), index=True, nullable=False)
     brand = Column(String(100), nullable=True)
-    market_price = Column(Float, nullable=False)             # Fırsat fiyatı (piyasa/tedarikçi)
-    reference_price = Column(Float, nullable=False)          # Bizim normal maliyetimiz veya referans fiyat
-    discount_percentage = Column(Float, nullable=False)      # % İndirim / Fırsat oranı
-    source_site = Column(String(200), nullable=True)         # Hangi sitede/tedarikçide bulundu
-    source_url = Column(Text, nullable=True)                 # Doğrudan sipariş linki
-    stock_status = Column(String(50), default="Stokta Var")  # Stok durumu
+    market_price = Column(Numeric(10, 2), nullable=False)             # Fırsat fiyatı (piyasa/tedarikçi)
+    reference_price = Column(Numeric(10, 2), nullable=False)          # Bizim normal maliyetimiz veya referans fiyat
+    discount_percentage = Column(Numeric(10, 2), nullable=False)      # % İndirim / Fırsat oranı
+    source_site = Column(String(200), nullable=True)                  # Hangi sitede/tedarikçide bulundu
+    source_url = Column(Text, nullable=True)                          # Doğrudan sipariş linki
+    stock_status = Column(String(50), default="Stokta Var")           # Stok durumu
     status = Column(String(50), default="Sipariş Verilebilir", index=True) # 'Sipariş Verilebilir', 'Sipariş Edildi', 'Kapatıldı'
     is_active = Column(Boolean, default=True, index=True)
-    details = Column(Text, nullable=True)                    # AI analiz özeti
+    details = Column(Text, nullable=True)                             # AI analiz özeti
     created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
     updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
 
     spare_part = relationship("SparePart", back_populates="opportunities")
+
+
+# ==============================================================================
+# 5. TOROS (TAMİRHANE / SERVİS ERP & BAĞIMSIZ SERVİS CRM - FAZ 5.5) TABLOLARI
+# ==============================================================================
+
+class TorosCustomer(Base):
+    """
+    Toros Tamirhane'ye özel, OnPar Customer tablosundan tamamen bağımsız Servis CRM Müşteri tablosu.
+    customer_type: 'INDIVIDUAL' (Bireysel) veya 'COMPANY' (Şirket / Kurumsal)
+    Opsiyonel linked_onpar_customer_id üzerinden OnPar Çift Kasa Virman köprüsünü destekler.
+    """
+    __tablename__ = "toros_customers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    customer_type = Column(String(20), default="INDIVIDUAL", nullable=False, index=True)  # INDIVIDUAL, COMPANY
+    full_name = Column(String(150), index=True, nullable=False)                           # Ad Soyad / Şirket Unvanı
+    phone = Column(String(30), index=True, nullable=True)
+    secondary_phone = Column(String(30), nullable=True)
+    tax_number = Column(String(30), nullable=True)                                        # TCKN / VKN (opsiyonel)
+    tax_office = Column(String(100), nullable=True)
+    email = Column(String(100), nullable=True)
+    company_name = Column(String(150), nullable=True, index=True)
+    address = Column(Text, nullable=True)
+    notes = Column(Text, nullable=True)
+    balance = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)             # Toros servis cari bakiyesi
+
+    # Opsiyonel OnPar Cari Köprüsü (Çift Kasa Virman uyumluluğu)
+    linked_onpar_customer_id = Column(Integer, ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    # Soft Delete
+    is_deleted = Column(Boolean, default=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
+
+    # İlişkiler
+    linked_onpar_customer = relationship("Customer", foreign_keys=[linked_onpar_customer_id])
+    vehicles = relationship("TorosVehicle", back_populates="toros_customer")
+    work_orders = relationship("WorkOrder", back_populates="toros_customer", order_by="desc(WorkOrder.created_at)")
+    transactions = relationship(
+        "TorosCustomerTransaction",
+        back_populates="toros_customer",
+        cascade="all, delete-orphan",
+        order_by="desc(TorosCustomerTransaction.created_at)"
+    )
+
+
+class TorosCustomerTransaction(Base):
+    """Toros Servis Müşterisi Cari Hareketleri (BORCLANDIRMA, TAHSILAT, IADE)."""
+    __tablename__ = "toros_customer_transactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    toros_customer_id = Column(Integer, ForeignKey("toros_customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    work_order_id = Column(Integer, ForeignKey("work_orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    transaction_type = Column(String(30), nullable=False, index=True)  # BORCLANDIRMA, TAHSILAT, IADE
+    amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    payment_method = Column(String(50), default="Nakit", nullable=False)
+    target_register = Column(String(50), default="TOROS_KASA", nullable=True)  # 'TOROS_KASA' veya 'ONPAR_KASA'
+    description = Column(Text, nullable=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+
+    # İlişkiler
+    toros_customer = relationship("TorosCustomer", back_populates="transactions")
+    work_order = relationship("WorkOrder")
+    user = relationship("User")
+
+
+class TorosVehicle(Base):
+    """
+    Toros Tamirhane'ye özel bağımsız Araç ve Servis Karnesi tablosu.
+    Plaka (plate) büyük harf ve boşluksuz olarak normalize edilip unique/indexli tutulur.
+    """
+    __tablename__ = "toros_vehicles"
+
+    id = Column(Integer, primary_key=True, index=True)
+    plate = Column(String(20), unique=True, index=True, nullable=False)                   # Örn: "34ABC123"
+    toros_customer_id = Column(Integer, ForeignKey("toros_customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    brand = Column(String(100), nullable=False, index=True)                               # Örn: Renault, Fiat
+    model = Column(String(100), nullable=False)                                           # Örn: Megane IV, Egea
+    year = Column(Integer, nullable=True)                                                 # Örn: 2021
+    vin = Column(String(50), nullable=True, index=True)                                   # Şasi No (opsiyonel)
+    engine_code = Column(String(50), nullable=True)                                       # Motor Kodu (opsiyonel)
+    fuel_type = Column(String(30), nullable=True)                                         # Benzin/Dizel/LPG/Hibrit/Elektrik
+    color = Column(String(50), nullable=True)                                             # Renk (opsiyonel)
+    last_km = Column(Integer, default=0, nullable=False)                                  # Son bilinen KM
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
+
+    # İlişkiler
+    toros_customer = relationship("TorosCustomer", back_populates="vehicles")
+    work_orders = relationship("WorkOrder", back_populates="vehicle", order_by="desc(WorkOrder.created_at)")
+
+    # Geriye dönük özellik uyumluluğu
+    @property
+    def plate_number(self):
+        return self.plate
+
+    @property
+    def model_year(self):
+        return self.year
+
+    @property
+    def vin_number(self):
+        return self.vin
+
+    @property
+    def mileage(self):
+        return self.last_km
+
+
+class Vehicle(Base):
+    """Eski/Legacy araç tablosu (geriye dönük uyumluluk için korunur)."""
+    __tablename__ = "vehicles"
+
+    id = Column(Integer, primary_key=True, index=True)
+    plate_number = Column(String(20), unique=True, index=True, nullable=False)
+    brand = Column(String(100), nullable=False, index=True)
+    model = Column(String(100), nullable=False)
+    model_year = Column(Integer, nullable=True)
+    vin_number = Column(String(50), nullable=True)
+    engine_code = Column(String(50), nullable=True)
+    fuel_type = Column(String(30), nullable=True)
+    color = Column(String(50), nullable=True)
+    mileage = Column(Integer, default=0, nullable=False)
+    customer_id = Column(Integer, ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=get_utc_now)
+    updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
+
+    customer = relationship("Customer", back_populates="vehicles")
+
+
+class WorkOrder(Base):
+    __tablename__ = "work_orders"
+
+    id = Column(Integer, primary_key=True, index=True)
+    order_number = Column(String(50), unique=True, index=True, nullable=False)  # Örn: "TOROS-2026-0001"
+    vehicle_id = Column(Integer, ForeignKey("toros_vehicles.id", ondelete="SET NULL"), nullable=True, index=True)
+    vehicle_plate = Column(String(20), index=True, nullable=True)               # Doğrudan Plaka Sütunu (Örn: "34ABC123")
+
+    # Faz 5.5: Bağımsız Toros Servis Müşterisi & Opsiyonel OnPar Referansı / Misafir Kabul
+    toros_customer_id = Column(Integer, ForeignKey("toros_customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    customer_id = Column(Integer, ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    guest_customer_name = Column(String(150), nullable=True)
+    guest_customer_phone = Column(String(30), nullable=True)
+
+    assigned_mechanic_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    # Durumlar: CREATED, DIAGNOSTICS, IN_PROGRESS, AWAITING_PAYMENT, CLOSED, CANCELLED
+    status = Column(String(30), default="CREATED", nullable=False, index=True)
+
+    # Profesyonel Oto Servis Kabul Alanları (Faz 5.5)
+    service_type = Column(String(50), default="ARIZA_ONARIM", nullable=True, index=True)
+    priority = Column(String(20), default="NORMAL", nullable=False, index=True)           # NORMAL, URGENT
+    fuel_level = Column(String(30), nullable=True)                                        # EMPTY, QUARTER, HALF, THREE_QUARTER, FULL
+    delivered_by_name = Column(String(150), nullable=True)                                # Aracı teslim eden kişi
+    delivered_by_phone = Column(String(30), nullable=True)
+    estimated_delivery_at = Column(DateTime(timezone=True), nullable=True)                # Tahmini teslim zamanı
+    estimated_cost = Column(Numeric(10, 2), nullable=True)
+    intake_notes = Column(Text, nullable=True)                                            # Araç içi emanetler & kabul notu
+
+    complaints = Column(Text, nullable=True)                                    # Müşteri Şikayetleri (Faz 3 ERP)
+    complaint = Column(Text, nullable=True)                                     # Müşteri Şikayeti / Giriş Notu
+    diagnosis = Column(Text, nullable=True)                                     # Usta Teşhisi / Ekspertiz
+    mileage_in = Column(Integer, nullable=True)                                 # Giriş Kilometresi
+
+    # Tutar Kalemleri (Finansal Numeric(10, 2))
+    total_parts_amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    total_labor_amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    discount_amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    total_cost = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    grand_total = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+
+    # Ödeme / Tahsilat Takibi (Faz 5.5 & Faz 8 Çift Kasa Tahsilat)
+    payment_status = Column(String(30), default="UNPAID", nullable=False, index=True)     # UNPAID, PARTIAL, PAID, ON_ACCOUNT
+    paid_amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    toros_kasa_paid_amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    onpar_kasa_paid_amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    last_payment_method = Column(String(50), nullable=True)
+    last_payment_register = Column(String(50), nullable=True)
+
+    invoice_pdf_path = Column(String(255), nullable=True)
+    closed_at = Column(DateTime(timezone=True), nullable=True)
+    closed_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
+
+    # İlişkiler
+    vehicle = relationship("TorosVehicle", back_populates="work_orders")
+    toros_customer = relationship("TorosCustomer", back_populates="work_orders")
+    customer = relationship("Customer", back_populates="work_orders")
+    assigned_mechanic = relationship("User", foreign_keys=[assigned_mechanic_id], back_populates="assigned_work_orders")
+    closed_by = relationship("User", foreign_keys=[closed_by_user_id], back_populates="closed_work_orders")
+    items = relationship("WorkOrderItem", back_populates="work_order", cascade="all, delete-orphan", order_by="WorkOrderItem.id")
+
+    def __init__(self, **kwargs):
+        if "complaints" in kwargs and "complaint" not in kwargs:
+            kwargs["complaint"] = kwargs["complaints"]
+        elif "complaint" in kwargs and "complaints" not in kwargs:
+            kwargs["complaints"] = kwargs["complaint"]
+
+        if "total_cost" in kwargs and "grand_total" not in kwargs:
+            kwargs["grand_total"] = kwargs["total_cost"]
+        elif "grand_total" in kwargs and "total_cost" not in kwargs:
+            kwargs["total_cost"] = kwargs["grand_total"]
+
+        super().__init__(**kwargs)
+
+    @property
+    def service_customer(self):
+        return self.toros_customer
+
+    @property
+    def delivered_by(self):
+        return self.delivered_by_name
+
+
+# Geriye dönük isim uyumluluğu
+ServiceCustomer = TorosCustomer
+ServiceCustomerTransaction = TorosCustomerTransaction
+
+
+class WorkOrderItem(Base):
+    __tablename__ = "work_order_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    work_order_id = Column(Integer, ForeignKey("work_orders.id", ondelete="CASCADE"), nullable=False, index=True)
+
+    # ItemType: 'PART' (Yedek Parça) veya 'LABOR' (İşçilik)
+    item_type = Column(String(20), nullable=False, index=True)
+
+    # SADECE PART ise On-Par stok tablosuna FK (spare_part_id / product_id), LABOR ise NULL
+    spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="SET NULL"), nullable=True, index=True)
+    product_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    description = Column(String(255), nullable=False)                                           # Kalem Açıklaması
+    quantity = Column(Numeric(10, 2), default=Decimal("1.00"), nullable=False)                  # Adet veya Saat
+    unit_price = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    unit_cost = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=True)                  # İç kullanım anındaki OnPar alış maliyeti
+    total_price = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+
+    stock_deducted = Column(Boolean, default=False, nullable=False)                             # Stoktan İç Talep olarak düşüldü mü?
+    created_at = Column(DateTime(timezone=True), default=get_utc_now)
+
+    # İlişkiler
+    work_order = relationship("WorkOrder", back_populates="items")
+    spare_part = relationship("SparePart", foreign_keys=[spare_part_id], back_populates="work_order_items")
+
+    def __init__(self, **kwargs):
+        if "spare_part_id" in kwargs and "product_id" not in kwargs:
+            kwargs["product_id"] = kwargs["spare_part_id"]
+        elif "product_id" in kwargs and "spare_part_id" not in kwargs:
+            kwargs["spare_part_id"] = kwargs["product_id"]
+        super().__init__(**kwargs)
+
+
+# ==============================================================================
+# 6. ÇİFT KASA (TOROS & ON-PAR) VE ŞİRKETLER ARASI (INTERCOMPANY) VİRMAN TABLOLARI
+# ==============================================================================
+
+class Toros_Kasa(Base):
+    __tablename__ = "toros_kasa"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), unique=True, index=True, default="TOROS_KASA", nullable=False)
+    balance = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    currency = Column(String(10), default="TRY", nullable=False)
+    description = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=get_utc_now)
+    updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
+
+
+class Intercompany_Transaction(Base):
+    __tablename__ = "intercompany_transactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    source_company = Column(String(50), default="TOROS", nullable=False, index=True)   # Parayı fiilen kasasına alan birim (Borçlu Kasa)
+    target_company = Column(String(50), default="ONPAR", nullable=False, index=True)   # Alacağı tahsil edilen stok/parça birimi (Alacaklı Kasa)
+    transaction_type = Column(String(60), default="CROSS_COMPANY_COLLECTION_VIRMAN", nullable=False, index=True)
+
+    customer_id = Column(Integer, ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    work_order_id = Column(Integer, ForeignKey("work_orders.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    payment_method = Column(String(50), default="Nakit", nullable=False)               # Nakit, Kredi Kartı, Havale/EFT
+    status = Column(String(40), default="PENDING_SETTLEMENT", nullable=False, index=True)  # PENDING_SETTLEMENT, SETTLED, CANCELLED
+    description = Column(Text, nullable=True)
+
+    created_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    settled_at = Column(DateTime(timezone=True), nullable=True)
+    settled_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
+
+    # İlişkiler
+    customer = relationship("Customer")
+    work_order = relationship("WorkOrder")
+    created_by = relationship("User", foreign_keys=[created_by_user_id])
+    settled_by = relationship("User", foreign_keys=[settled_by_user_id])
+
+
+class CashTransaction(Base):
+    """
+    Çift Kasa (TOROS_KASA & ONPAR_KASA) Kurumsal Kasa Hareket Defteri.
+    Her tahsilat, ödeme ve şirketler arası virman mahsuplaşması ilgili kasaya
+    giriş (IN) / çıkış (OUT) satırı ve işlem sonrası bakiye ile kaydedilir.
+    """
+    __tablename__ = "cash_transactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    register_name = Column(String(50), nullable=False, index=True)  # 'TOROS_KASA' veya 'ONPAR_KASA'
+    direction = Column(String(10), nullable=False, index=True)      # 'IN' veya 'OUT'
+    amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    balance_after = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    transaction_type = Column(String(60), nullable=False, index=True)  # WORK_ORDER_PAYMENT, INTERCOMPANY_VIRMAN_OUT, INTERCOMPANY_VIRMAN_IN, SALE, vb.
+    payment_method = Column(String(50), default="Nakit", nullable=False)
+    reference_type = Column(String(50), nullable=True, index=True)  # 'work_order', 'intercompany_tx', 'sale', 'customer_tx'
+    reference_id = Column(Integer, nullable=True, index=True)
+    description = Column(Text, nullable=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+
+    user = relationship("User")
+
+
+# Geriye dönük / alternatif isimlendirme uyumluluğu
+SpareParts = SparePart
+WorkOrders = WorkOrder
+WorkOrderItems = WorkOrderItem
+CashRegister = Toros_Kasa
+IntercompanyTransaction = Intercompany_Transaction
+
+

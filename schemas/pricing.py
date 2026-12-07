@@ -24,8 +24,35 @@ class ExtractedMarketData(BaseModel):
     source_site: Optional[str] = Field(None, description="Verinin çekildiği web sitesi/kaynak")
     source_url: Optional[str] = Field(None, description="Ürün doğrudan linki")
     notes: Optional[str] = Field(None, description="Model veya uyumluluk detayları")
+    brand_match: bool = Field(default=True, description="Katalog markası ile tam/doğrulanmış eşleşme")
+    brand_detected: Optional[str] = Field(None, description="Sayfada/teklifte tespit edilen asıl marka")
+    validation_error: Optional[str] = Field(None, description="Hata/Uyuşmazlık kodu (örn: BRAND_MISMATCH)")
+    extracted_prices: List[float] = Field(default_factory=list, description="Google Shopping'den çekilen tüm fiyatlar")
+    median_price: Optional[float] = Field(None, description="Çekilen fiyatların ortancası (Consensus)")
 
     model_config = ConfigDict(extra="ignore")
+
+
+class SparePartApprovalItem(BaseModel):
+    """
+    needs_manual_review == True olan ve frontend onay masasına sunulacak parça modeli.
+    """
+    id: int
+    barcode: Optional[str] = None
+    name: str
+    brand: Optional[str] = None
+    category: Optional[str] = None
+    model: Optional[str] = None
+    oem_code: Optional[str] = None
+    stock_quantity: Optional[int] = 0
+    buy_price: float = 0.0
+    sell_price: float = 0.0
+    proposed_buy_price: Optional[float] = None
+    needs_manual_review: bool = False
+    is_opportunity: Optional[bool] = False
+    updated_at: Optional[datetime] = None
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class PendingApprovalResponse(BaseModel):
@@ -104,8 +131,15 @@ class AgentRunSummary(BaseModel):
     auto_updated: int
     approvals_created: int
     opportunities_found: int
+    validation_rejected: int = 0
+    dry_run: bool = False
     errors: List[str] = []
     duration_seconds: float = 0.0
+    updated_items: List[Dict[str, Any]] = []
+    opportunity_details: List[Dict[str, Any]] = []
+    validation_rejected_items: List[Dict[str, Any]] = []
+
+    model_config = ConfigDict(extra="ignore")
 
 
 class AgentStatusResponse(BaseModel):

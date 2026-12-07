@@ -1,13 +1,14 @@
 fastapi
 uvicorn
 sqlalchemy
+psycopg[binary]
 psycopg2-binary
 pydantic
 passlib
 bcrypt==3.2.2
 python-jose[cryptography]
 python-multipart
-google-generativeai
+google-genai
 python-dotenv
 pandas
 openpyxl
@@ -15,4 +16,6 @@ apscheduler
 playwright
 beautifulsoup4
 httpx
+requests
 anthropic
+reportlab
