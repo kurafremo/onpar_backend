@@ -41,7 +41,7 @@ ALLOWED_PUBLIC_ROLES = {
     "usta",
     "depocu",
 }
-ADMIN_ROLES = {"admin", "patron"}
+ADMIN_ROLES = {"admin", "patron", "owner", "yonetici", "yönetici", "manager"}
 
 FAILED_LOGIN_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
 RATE_LIMIT_LOGIN_MAX = 5

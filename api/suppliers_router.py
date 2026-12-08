@@ -18,6 +18,7 @@ from api.deps import (
     log_audit_trail,
     record_cash_transaction,
     require_admin,
+    is_manager_or_owner,
     sanitize_search_query,
 )
 from database import get_db
@@ -306,7 +307,7 @@ def add_supplier_transaction(
     elif ttype == "IADE":
         sup.balance = to_decimal(cur_bal - amount_dec)
     elif ttype == "DEVIR":
-        if (current_user.role or "").lower() not in ("admin", "patron"):
+        if not is_manager_or_owner(current_user):
             db.rollback()
             raise HTTPException(
                 status_code=403,

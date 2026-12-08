@@ -92,6 +92,19 @@ class TorosCustomerTransactionCreate(BaseModel):
     target_register: str = Field(default="TOROS_KASA", description="Tahsilat kasası: TOROS_KASA veya ONPAR_KASA")
     work_order_id: Optional[int] = Field(None, description="Varsa ilişkili İş Emri ID")
     description: Optional[str] = Field(None, max_length=500, description="Açıklama")
+    discount_amount: Optional[float] = Field(
+        None, ge=0, le=10_000_000,
+        description="TAHSILAT'ta İskonto / Yuvarlama (₺): kasaya girmez, cari bakiyeden düşer",
+    )
+
+
+class BalanceAdjustRequest(BaseModel):
+    """Patron: Cari Bakiye Düzelt (Borç/Alacak Ayarla). new_balance VEYA delta verilir; not zorunlu."""
+    model_config = ConfigDict(allow_inf_nan=False)
+    new_balance: Optional[float] = Field(None, ge=-10_000_000, le=10_000_000)
+    delta: Optional[float] = Field(None, ge=-10_000_000, le=10_000_000)
+    note: str = Field(..., min_length=3, max_length=500, description="Zorunlu açıklama")
+    ledger_type: Optional[str] = Field(None, description="OnPar carisi için ONPAR veya TOROS")
 
 
 class TorosCustomerTransactionResponse(BaseModel):
@@ -176,7 +189,11 @@ class TorosVehicleCreate(BaseModel):
 
 
 class TorosVehicleUpdate(BaseModel):
+    plate: Optional[str] = Field(None, description="Yeni plaka (otomatik büyük harf/boşluksuz)")
+    plate_number: Optional[str] = None
     toros_customer_id: Optional[int] = None
+    unlink_customer: Optional[bool] = Field(None, description="True ise araç sahibinden ayrılır")
+    transfer_note: Optional[str] = Field(None, max_length=500, description="Sahip devri notu")
     brand: Optional[str] = None
     model: Optional[str] = None
     year: Optional[int] = None
@@ -204,6 +221,7 @@ class VehicleWorkOrderBrief(BaseModel):
     payment_status: str = "UNPAID"
     created_at: Optional[datetime] = None
     closed_at: Optional[datetime] = None
+    next_service_km: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -225,6 +243,7 @@ class TorosVehicleResponse(BaseModel):
     last_km: int = 0
     mileage: int = 0
     notes: Optional[str] = None
+    is_deleted: bool = False
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -283,6 +302,7 @@ class WorkOrderItemResponse(BaseModel):
     quantity: float
     unit_price: float
     total_price: float
+    unit_cost: Optional[float] = None
     stock_deducted: bool
     created_at: Optional[datetime] = None
     oem_code: Optional[str] = None
@@ -297,6 +317,33 @@ class WorkOrderItemResponse(BaseModel):
         elif self.product_id is not None and self.spare_part_id is None:
             self.spare_part_id = self.product_id
         return self
+
+
+class WorkOrderItemUpdate(BaseModel):
+    """Kalem bazlı fiyat/adet/indirim düzenleme (sadece bu iş emri için; katalog fiyatı değişmez)."""
+    model_config = ConfigDict(allow_inf_nan=False)
+    description: Optional[str] = Field(None, min_length=1, max_length=255)
+    quantity: Optional[float] = Field(None, gt=0, le=100_000)
+    unit_price: Optional[float] = Field(None, ge=0, le=10_000_000)
+    discount_mode: Optional[str] = Field(None, description="PERCENT veya AMOUNT (satır indirimi)")
+    discount_value: Optional[float] = Field(None, ge=0, le=10_000_000)
+    allow_below_cost: Optional[bool] = False
+
+
+class WorkOrderPricingUpdate(BaseModel):
+    """3 Modlu Genel İndirim & Bakiye Düzeltme: PERCENT (%), AMOUNT (₺), FINAL_TOTAL (anlaşılan son tutar)."""
+    model_config = ConfigDict(allow_inf_nan=False)
+    mode: str = Field(..., description="PERCENT, AMOUNT veya FINAL_TOTAL")
+    value: float = Field(..., ge=0, le=10_000_000)
+    note: Optional[str] = Field(None, max_length=500, description="Düzeltme açıklaması (Audit Log)")
+    allow_below_cost: Optional[bool] = False
+
+
+class PaymentSplit(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    payment_method: str = Field(default="Nakit")
+    amount: float = Field(..., ge=0, le=10_000_000)
+    target_register: Optional[str] = None
 
 
 # ==============================================================================
@@ -330,6 +377,7 @@ class WorkOrderCreate(BaseModel):
     complaint: Optional[str] = Field(None, description="Müşteri Şikayeti / Arıza Bildirimi")
     complaints: Optional[str] = Field(None, description="Müşteri Şikayetleri")
     mileage_in: Optional[int] = Field(None, description="Giriş Kilometresi")
+    next_service_km: Optional[int] = Field(None, ge=0, le=5_000_000, description="Sonraki Bakım KM")
 
     # Profesyonel Araç Kabul Alanları (Faz 5.5)
     service_type: Optional[str] = Field(default="ARIZA_ONARIM")
@@ -397,6 +445,10 @@ class WorkOrderUpdate(BaseModel):
     created_at: Optional[datetime] = Field(
         None, description="Servis giriş tarihi düzeltmesi (yalnız Yönetici/Patron)"
     )
+    next_service_km: Optional[int] = Field(None, ge=0, le=5_000_000)
+    toros_customer_id: Optional[int] = Field(None, description="Müşteri değiştir (Toros müşteri ID)")
+    clear_customer: Optional[bool] = Field(None, description="True ise müşteri bağı kaldırılır (misafir)")
+    plate: Optional[str] = Field(None, max_length=20, description="Araç/plaka değiştir")
 
 
 class WorkOrderStatusUpdate(BaseModel):
@@ -409,11 +461,22 @@ class WorkOrderStatusUpdate(BaseModel):
 
 class WorkOrderPaymentCreate(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
-    amount: float = Field(..., gt=0, le=10_000_000, description="Tahsilat veya açık hesap tutarı (TL)")
+    amount: Optional[float] = Field(None, gt=0, le=10_000_000, description="Tahsilat veya açık hesap tutarı (TL)")
     payment_method: str = Field(default="Nakit", description="Nakit, Kredi Kartı, Havale/EFT, Açık Hesap")
     target_register: str = Field(default="TOROS_KASA", description="Tahsilat kasası: TOROS_KASA veya ONPAR_KASA")
     close_order: bool = Field(default=True, description="İşlem sonrası iş emrini CLOSED durumuna geçir")
     description: Optional[str] = Field(None, max_length=500, description="Tahsilat notu")
+    # Karma ödeme (Nakit + Kart + Havale) ve kısmi tahsilat (kalanı cariye yaz)
+    payments: Optional[List[PaymentSplit]] = Field(None, description="Karma ödeme satırları")
+    remainder_to_account: Optional[bool] = Field(
+        False, description="True ise ödenmeyen kalan Toros müşteri carisine (Açık Hesap) yazılır"
+    )
+
+    @model_validator(mode="after")
+    def _require_amount_or_payments(self):
+        if self.amount is None and not self.payments and not self.remainder_to_account:
+            raise ValueError("Tahsilat tutarı (amount) veya ödeme satırları (payments) zorunludur.")
+        return self
 
 
 class WorkOrderPaymentResponse(BaseModel):
@@ -431,6 +494,7 @@ class WorkOrderPaymentResponse(BaseModel):
     onpar_kasa_new_balance: Optional[float] = None
     toros_customer_new_balance: Optional[float] = None
     intercompany_transaction_id: Optional[int] = None
+    on_account_amount: Optional[float] = None
 
 
 class WorkOrderResponse(BaseModel):
@@ -464,7 +528,11 @@ class WorkOrderResponse(BaseModel):
     complaint: Optional[str] = None
     diagnosis: Optional[str] = None
     mileage_in: Optional[int] = None
+    next_service_km: Optional[int] = None
 
+    subtotal_amount: float = 0.0
+    parts_cost_amount: float = 0.0
+    is_deleted: bool = False
     total_parts_amount: float = 0.0
     total_labor_amount: float = 0.0
     discount_amount: float = 0.0

@@ -2,7 +2,9 @@
 On-Par Enterprise ERP - AI Pricing & Opportunity Pydantic Schemas
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+import json
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 
@@ -29,6 +31,12 @@ class ExtractedMarketData(BaseModel):
     validation_error: Optional[str] = Field(None, description="Hata/Uyuşmazlık kodu (örn: BRAND_MISMATCH)")
     extracted_prices: List[float] = Field(default_factory=list, description="Google Shopping'den çekilen tüm fiyatlar")
     median_price: Optional[float] = Field(None, description="Çekilen fiyatların ortancası (Consensus)")
+    # 3 katmanlı fiyat ajanı kanıtları (opsiyonel; eski istemciler etkilenmez)
+    min_price: Optional[float] = Field(None, description="Filtrelenmiş en düşük piyasa fiyatı")
+    max_price: Optional[float] = Field(None, description="Filtrelenmiş en yüksek piyasa fiyatı")
+    source_count: Optional[int] = Field(None, description="Fiyat bulunan farklı kaynak sayısı")
+    price_sources: Optional[List[Dict[str, Any]]] = Field(None, description="[{source_name,url,price,title,tier}]")
+    tiers_used: Optional[List[str]] = Field(None, description="Kullanılan araştırma katmanları")
 
     model_config = ConfigDict(extra="ignore")
 
@@ -74,8 +82,36 @@ class PendingApprovalResponse(BaseModel):
     created_at: datetime
     reviewed_at: Optional[datetime] = None
     reviewed_by: Optional[int] = None
+    # Fiyat ajanı kanıtları (raw_extracted_data JSON'undan türetilir; opsiyonel)
+    min_price: Optional[float] = None
+    median_price: Optional[float] = None
+    max_price: Optional[float] = None
+    source_count: Optional[int] = None
+    price_sources: Optional[List[Dict[str, Any]]] = None
+    tiers_used: Optional[List[str]] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _attach_market_evidence(cls, data: Any) -> Any:
+        raw = getattr(data, "raw_extracted_data", None) if not isinstance(data, dict) else data.get("raw_extracted_data")
+        if not raw:
+            return data
+        try:
+            evidence = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except Exception:
+            return data
+        if not isinstance(evidence, dict):
+            return data
+        if not isinstance(data, dict):
+            data = {name: getattr(data, name, None) for name in cls.model_fields if hasattr(data, name)}
+        else:
+            data = dict(data)
+        for key in ("min_price", "median_price", "max_price", "source_count", "price_sources", "tiers_used"):
+            if data.get(key) is None and evidence.get(key) is not None:
+                data[key] = evidence.get(key)
+        return data
 
 
 class OpportunityProductResponse(BaseModel):

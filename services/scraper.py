@@ -727,7 +727,53 @@ class AutomotiveMarketScraper:
         save_traces: Optional[bool] = None
     ) -> List[Dict[str, Any]]:
         """
-        Belirtilen OEM parça numarası, marka ve parça adı için Google Shopping (&tbm=shop) taraması yapar.
+        3 katmanlı fiyat ajanı (market_price_agent) ile araştırır. Sonuç bulunursa
+        `consensus` alanlı tek bir kayıt döner (pricing_engine LLM'e gerek duymadan kullanır).
+        Bulunamazsa ve PRICE_AGENT_LEGACY_GOOGLE açıksa eski Google Shopping yolu denenir.
+        """
+        cleaned_oem = (oem_code or "").strip()
+        if cleaned_oem.upper() == "UNKNOWN":
+            cleaned_oem = ""
+        results: List[Dict[str, Any]] = []
+        if getattr(settings, "PRICE_AGENT_MULTI_TIER", True):
+            try:
+                from services.market_price_agent import research_prices
+                research = await asyncio.to_thread(
+                    research_prices, cleaned_oem, brand, part_name, settings.GEMINI_API_KEY
+                )
+            except Exception as exc:
+                logger.warning(f"Çok katmanlı fiyat ajanı hata verdi: {exc}")
+                research = {"status": "ERROR", "count": 0, "sources": [], "warnings": [str(exc)]}
+            first_url = (research.get("sources") or [{}])[0].get("url") if research.get("sources") else None
+            results.append({
+                "source_site": "MultiTierAgent",
+                "source_url": first_url,
+                "status_code": 200 if research.get("count") else 0,
+                "raw_content": "",
+                "anti_bot_detected": False,
+                "engine_used": "market_price_agent",
+                "error": None if research.get("count") else "; ".join(research.get("warnings") or []) or "Geçerli fiyat bulunamadı",
+                "extracted_prices": [s.get("price") for s in research.get("sources") or []],
+                "median_price": research.get("median"),
+                "shopping_items": [],
+                "brand": (brand or "").strip(),
+                "oem_code": cleaned_oem,
+                "consensus": research if research.get("count") else None,
+            })
+            if research.get("count") or not getattr(settings, "PRICE_AGENT_LEGACY_GOOGLE", False):
+                return results
+        results.extend(await self.scrape_google_shopping_legacy(oem_code, brand, part_name, save_traces))
+        return results
+
+    async def scrape_google_shopping_legacy(
+        self,
+        oem_code: Optional[str] = None,
+        brand: Optional[str] = None,
+        part_name: Optional[str] = None,
+        save_traces: Optional[bool] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        (Eski yol) Belirtilen OEM parça numarası, marka ve parça adı için Google Shopping (&tbm=shop) taraması yapar.
         Çok Aşamalı Arama:
         - Önce Marka + OEM arar
         - Sonuç gelmezse veya OEM boşsa Parça Adı + Marka ile arama yapar

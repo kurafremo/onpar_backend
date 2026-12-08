@@ -23,6 +23,8 @@ from api.deps import (
     get_or_create_kasa,
     record_cash_transaction,
     require_admin,
+    is_manager_or_owner,
+    enforce_discount_policy,
     display_vehicle_plate,
     normalize_vehicle_plate,
     sanitize_like_term,
@@ -34,6 +36,9 @@ from schemas.toros import (
     TorosCustomerUpdate,
     TorosCustomerResponse,
     TorosCustomerTransactionCreate,
+    BalanceAdjustRequest,
+    WorkOrderItemUpdate,
+    WorkOrderPricingUpdate,
     TorosCustomerTransactionResponse,
     TorosCustomerDetailResponse,
     TorosMechanicResponse,
@@ -64,6 +69,7 @@ from schemas.toros import (
 from services.pdf_generator import generate_toros_work_order_pdf
 from services.notification_service import send_b2b_push_notification
 from services.pricing_engine import process_cross_company_payment
+from services.erp_finance import compute_discount, compute_line_total, split_payment
 
 toros_router = APIRouter(tags=["Toros Tamirhane / Servis CRM & ERP"])
 
@@ -83,6 +89,7 @@ def generate_order_number(db: Session) -> str:
     prefix = f"TOROS-{current_year}-"
     last_order = (
         db.query(models.WorkOrder)
+        .execution_options(include_deleted=True)
         .filter(models.WorkOrder.order_number.like(f"{prefix}%"))
         .order_by(models.WorkOrder.id.desc())
         .first()
@@ -384,6 +391,7 @@ def _build_wo_brief(o: models.WorkOrder) -> VehicleWorkOrderBrief:
         payment_status=o.payment_status or "UNPAID",
         created_at=o.created_at,
         closed_at=o.closed_at,
+        next_service_km=getattr(o, "next_service_km", None),
     )
 
 
@@ -406,6 +414,7 @@ def _enrich_vehicle(v: models.TorosVehicle, include_recent_orders: bool = False)
         last_km=v.last_km or 0,
         mileage=v.last_km or 0,
         notes=v.notes,
+        is_deleted=bool(getattr(v, "is_deleted", False)),
         created_at=v.created_at,
         updated_at=v.updated_at,
         toros_customer_name=(
@@ -485,6 +494,10 @@ def _enrich_work_order(wo: models.WorkOrder, include_items: bool = False):
     resp.mechanic_name = wo.assigned_mechanic.username if wo.assigned_mechanic else "Atanmadı"
     resp.total_parts_amount = float(to_decimal(wo.total_parts_amount))
     resp.total_labor_amount = float(to_decimal(wo.total_labor_amount))
+    resp.subtotal_amount = float(
+        to_decimal(to_decimal(wo.total_parts_amount) + to_decimal(wo.total_labor_amount))
+    )
+    resp.parts_cost_amount = float(_work_order_cost(wo))
     resp.discount_amount = float(to_decimal(wo.discount_amount))
     final_tot = to_decimal(wo.grand_total or wo.total_cost)
     paid = to_decimal(wo.paid_amount)
@@ -502,6 +515,7 @@ def _enrich_work_order(wo: models.WorkOrder, include_items: bool = False):
             ir.quantity = float(to_decimal(i.quantity, "1.00"))
             ir.unit_price = float(to_decimal(i.unit_price))
             ir.total_price = float(to_decimal(i.total_price))
+            ir.unit_cost = float(to_decimal(i.unit_cost)) if i.unit_cost is not None else None
             if i.spare_part:
                 ir.oem_code = i.spare_part.oem_code
                 ir.barcode = i.spare_part.barcode
@@ -509,6 +523,18 @@ def _enrich_work_order(wo: models.WorkOrder, include_items: bool = False):
         resp.items = item_responses
 
     return resp
+
+
+def _work_order_cost(wo: models.WorkOrder) -> Decimal:
+    """İş emrindeki PART kalemlerinin toplam alış maliyeti (zararına satış kontrolü)."""
+    return sum(
+        (
+            to_decimal(to_decimal(i.unit_cost) * to_decimal(i.quantity, "1.00"))
+            for i in (wo.items or [])
+            if i.item_type == "PART" and i.unit_cost is not None
+        ),
+        Decimal("0.00"),
+    )
 
 
 def _build_vehicle_history_response(db: Session, vehicle: models.TorosVehicle) -> VehicleHistoryResponse:
@@ -827,11 +853,17 @@ def add_toros_customer_transaction(
     now = get_utc_now()
     cur_bal = to_decimal(tc.balance)
     created_ic_tx: Optional[models.Intercompany_Transaction] = None
+    # İskonto / Yuvarlama: yalnız TAHSILAT'ta; kasaya girmez, cari bakiyeden düşer
+    discount_dec = (
+        to_decimal(tx_in.discount_amount)
+        if tx_type == "TAHSILAT" and tx_in.discount_amount
+        else Decimal("0.00")
+    )
 
     if tx_type == "BORCLANDIRMA":
         tc.balance = to_decimal(cur_bal + amount_dec)
     elif tx_type in ("TAHSILAT", "IADE"):
-        tc.balance = to_decimal(cur_bal - amount_dec)
+        tc.balance = to_decimal(cur_bal - amount_dec - discount_dec)
 
     tc.updated_at = now
     tx = models.TorosCustomerTransaction(
@@ -936,6 +968,40 @@ def add_toros_customer_transaction(
                 created_ic_tx = wo_ic
             rem_to_alloc = to_decimal(rem_to_alloc - alloc)
 
+        # İskonto/yuvarlama tutarını hâlâ kalanı olan iş emirlerine iskonto olarak dağıt
+        # (iş emri kalanı ile cari bakiye birlikte sıfırlanır; kasa etkilenmez).
+        disc_left = discount_dec
+        if disc_left > Decimal("0.00"):
+            db.add(models.TorosCustomerTransaction(
+                toros_customer_id=tc.id,
+                work_order_id=tx_in.work_order_id,
+                transaction_type="ISKONTO",
+                amount=disc_left,
+                payment_method="İskonto/Yuvarlama",
+                target_register=None,
+                description=f"Tahsilat İskontosu / Yuvarlama ({tx_in.description or tc.full_name})",
+                user_id=current_user.id,
+                created_at=now,
+            ))
+            for open_wo in candidate_orders:
+                if disc_left <= Decimal("0.00"):
+                    break
+                wo_rem = max(
+                    Decimal("0.00"),
+                    to_decimal(to_decimal(open_wo.grand_total or open_wo.total_cost) - to_decimal(open_wo.paid_amount)),
+                )
+                if wo_rem <= Decimal("0.00"):
+                    continue
+                d_alloc = min(disc_left, wo_rem)
+                open_wo.discount_amount = to_decimal(to_decimal(open_wo.discount_amount) + d_alloc)
+                recalculate_work_order_totals(open_wo)
+                if to_decimal(open_wo.paid_amount) >= to_decimal(open_wo.grand_total):
+                    open_wo.payment_status = "PAID"
+                _reconcile_work_order_intercompany_and_sales(
+                    db=db, wo=open_wo, payment_method=method, user_id=current_user.id, now=now
+                )
+                disc_left = to_decimal(disc_left - d_alloc)
+
         # İş emrine bağlı olmayan saf Toros cari alacağı ONPAR_KASA'ya tahsil edildiyse ters virman oluştur
         if rem_to_alloc > Decimal("0.00") and target_reg == "ONPAR_KASA":
             created_ic_tx = models.Intercompany_Transaction(
@@ -966,6 +1032,7 @@ def add_toros_customer_transaction(
         details=(
             f"Toros Müşterisi #{tc.id} ({tc.full_name}) {tx_type}: {amount_dec} TL "
             f"({tx.payment_method}, Kasa: {target_reg if tx_type == 'TAHSILAT' else '-'})"
+            + (f" | İskonto/Yuvarlama: {discount_dec} TL" if discount_dec > Decimal("0.00") else "")
         ),
         created_at=now,
     ))
@@ -985,6 +1052,65 @@ def add_toros_customer_transaction(
     return resp
 
 
+@toros_router.post("/api/toros/customers/{tc_id}/balance-adjust", response_model=TorosCustomerResponse)
+@toros_router.post("/toros/customers/{tc_id}/balance-adjust", response_model=TorosCustomerResponse)
+def adjust_toros_customer_balance(
+    tc_id: int,
+    adj_in: BalanceAdjustRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    """Patron: Toros cari bakiyesini doğrudan düzeltir (kasa etkilenmez, zorunlu not + Audit Log)."""
+    tc = (
+        db.query(models.TorosCustomer)
+        .filter(models.TorosCustomer.id == tc_id, models.TorosCustomer.is_deleted == False)
+        .with_for_update()
+        .first()
+    )
+    if not tc:
+        raise HTTPException(status_code=404, detail="Toros servis müşterisi bulunamadı.")
+    old_bal = to_decimal(tc.balance)
+    if adj_in.new_balance is not None:
+        new_bal = to_decimal(adj_in.new_balance)
+    elif adj_in.delta is not None:
+        new_bal = to_decimal(old_bal + to_decimal(adj_in.delta))
+    else:
+        raise HTTPException(status_code=400, detail="new_balance veya delta alanlarından biri zorunludur.")
+    diff = to_decimal(new_bal - old_bal)
+    if diff == Decimal("0.00"):
+        return _enrich_toros_customer(tc)
+    now = get_utc_now()
+    tc.balance = new_bal
+    tc.updated_at = now
+    db.add(models.TorosCustomerTransaction(
+        toros_customer_id=tc.id,
+        transaction_type="BAKIYE_DUZELTME",
+        amount=abs(diff),
+        payment_method="Düzeltme",
+        target_register=None,
+        description=f"Cari Bakiye Düzeltme ({'Borç +' if diff > 0 else 'Alacak -'}{abs(diff)} TL): {adj_in.note.strip()}",
+        user_id=current_user.id,
+        created_at=now,
+    ))
+    db.add(models.AuditLog(
+        user_id=current_user.id,
+        action="TOROS_CUSTOMER_BALANCE_ADJUSTED",
+        entity_name="toros_customers",
+        entity_id=tc.id,
+        details=json.dumps({
+            "customer": tc.full_name,
+            "old_balance": str(old_bal),
+            "new_balance": str(new_bal),
+            "diff": str(diff),
+            "note": adj_in.note.strip(),
+        }, ensure_ascii=False),
+        created_at=now,
+    ))
+    db.commit()
+    db.refresh(tc)
+    return _enrich_toros_customer(tc)
+
+
 # ==============================================================================
 # 0b. SORUMLU USTA (MECHANICS) LİSTESİ
 # ==============================================================================
@@ -997,7 +1123,7 @@ def list_toros_mechanics(
 ):
     """İş emrine atanabilecek aktif ustaları ve servis yetkililerini listeler."""
     users = db.query(models.User).filter(models.User.is_active == True).all()
-    eligible = [u for u in users if (u.role or "").lower() in ("mechanic", "usta", "admin", "patron")]
+    eligible = [u for u in users if ((u.role or "").lower() in ("mechanic", "usta") or is_manager_or_owner(u))]
     if not eligible:
         eligible = users
     eligible.sort(key=lambda u: (0 if (u.role or "").lower() in ("mechanic", "usta") else 1, u.username.lower()))
@@ -1154,9 +1280,37 @@ def create_toros_vehicle(
 ):
     """Yeni Toros araç kaydı oluşturur."""
     norm_plate = format_plate(v_in.plate or "")
-    existing = db.query(models.TorosVehicle).filter(models.TorosVehicle.plate == norm_plate).first()
-    if existing:
+    existing = (
+        db.query(models.TorosVehicle)
+        .execution_options(include_deleted=True)
+        .filter(models.TorosVehicle.plate == norm_plate)
+        .first()
+    )
+    if existing and not existing.is_deleted:
         raise HTTPException(status_code=400, detail=f"'{norm_plate}' plakalı araç zaten kayıtlı.")
+    if existing and existing.is_deleted:
+        # Arşivdeki aynı plakalı araç yeni bilgilerle geri yüklenir (plaka UNIQUE çakışması olmaz)
+        now = get_utc_now()
+        existing.is_deleted = False
+        existing.deleted_at = None
+        existing.toros_customer_id = v_in.toros_customer_id
+        existing.brand = v_in.brand.strip()
+        existing.model = v_in.model.strip()
+        existing.year = v_in.year
+        existing.vin = v_in.vin.strip() if v_in.vin else existing.vin
+        existing.last_km = max(existing.last_km or 0, v_in.last_km or 0)
+        existing.updated_at = now
+        db.add(models.AuditLog(
+            user_id=current_user.id,
+            action="TOROS_VEHICLE_RESTORED",
+            entity_name="toros_vehicles",
+            entity_id=existing.id,
+            details=f"Arşivdeki {norm_plate} plakalı araç yeniden kaydedildi.",
+            created_at=now,
+        ))
+        db.commit()
+        db.refresh(existing)
+        return _enrich_vehicle(existing, include_recent_orders=False)
 
     now = get_utc_now()
     vehicle = models.TorosVehicle(
@@ -1189,9 +1343,67 @@ def update_toros_vehicle(
     current_user: models.User = Depends(get_current_user),
 ):
     """Kayıtlı Toros aracını günceller."""
-    vehicle = db.query(models.TorosVehicle).filter(models.TorosVehicle.id == vehicle_id).first()
+    vehicle = (
+        db.query(models.TorosVehicle)
+        .filter(models.TorosVehicle.id == vehicle_id)
+        .with_for_update()
+        .first()
+    )
     if not vehicle:
         raise HTTPException(status_code=404, detail="Araç bulunamadı.")
+
+    now = get_utc_now()
+    audit_notes: List[str] = []
+    new_plate_raw = v_in.plate if v_in.plate is not None else v_in.plate_number
+    if new_plate_raw is not None and new_plate_raw.strip():
+        new_plate = format_plate(new_plate_raw)
+        if new_plate != vehicle.plate:
+            clash = (
+                db.query(models.TorosVehicle)
+                .execution_options(include_deleted=True)
+                .filter(models.TorosVehicle.plate == new_plate, models.TorosVehicle.id != vehicle.id)
+                .first()
+            )
+            if clash:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"'{new_plate}' plakası başka bir araç kaydında kullanılıyor"
+                    + (" (arşivde)." if clash.is_deleted else "."),
+                )
+            old_plate = vehicle.plate
+            vehicle.plate = new_plate
+            # Servis geçmişinin kopmaması için bu araca bağlı iş emirlerinin plaka sütunu da güncellenir
+            for wo_row in (
+                db.query(models.WorkOrder)
+                .execution_options(include_deleted=True)
+                .filter(
+                    or_(
+                        models.WorkOrder.vehicle_id == vehicle.id,
+                        models.WorkOrder.vehicle_plate == old_plate,
+                    )
+                )
+                .all()
+            ):
+                wo_row.vehicle_plate = new_plate
+                wo_row.vehicle_id = vehicle.id
+            audit_notes.append(f"Plaka: {old_plate} -> {new_plate}")
+
+    if v_in.unlink_customer:
+        if vehicle.toros_customer_id is not None:
+            audit_notes.append(f"Sahip bağı kaldırıldı (eski müşteri #{vehicle.toros_customer_id})")
+        vehicle.toros_customer_id = None
+    elif v_in.toros_customer_id is not None and v_in.toros_customer_id != vehicle.toros_customer_id:
+        new_owner = (
+            db.query(models.TorosCustomer)
+            .filter(models.TorosCustomer.id == v_in.toros_customer_id, models.TorosCustomer.is_deleted == False)
+            .first()
+        )
+        if not new_owner:
+            raise HTTPException(status_code=404, detail="Devredilecek yeni sahip (Toros müşterisi) bulunamadı.")
+        audit_notes.append(
+            f"Sahip devri: #{vehicle.toros_customer_id or '-'} -> #{new_owner.id} ({new_owner.full_name})"
+            + (f" | Not: {v_in.transfer_note.strip()}" if v_in.transfer_note else "")
+        )
 
     if v_in.brand is not None and v_in.brand.strip():
         vehicle.brand = v_in.brand.strip()
@@ -1212,15 +1424,86 @@ def update_toros_vehicle(
     resolved_km = v_in.last_km if v_in.last_km is not None else v_in.mileage
     if resolved_km is not None:
         vehicle.last_km = resolved_km
-    if v_in.toros_customer_id is not None:
+    if v_in.toros_customer_id is not None and not v_in.unlink_customer:
         vehicle.toros_customer_id = v_in.toros_customer_id
     if v_in.notes is not None:
         vehicle.notes = v_in.notes
 
-    vehicle.updated_at = get_utc_now()
+    vehicle.updated_at = now
+    if audit_notes:
+        db.add(models.AuditLog(
+            user_id=current_user.id,
+            action="TOROS_VEHICLE_UPDATED",
+            entity_name="toros_vehicles",
+            entity_id=vehicle.id,
+            details=f"Araç {vehicle.plate} güncellendi: " + "; ".join(audit_notes),
+            created_at=now,
+        ))
     db.commit()
     db.refresh(vehicle)
     return _enrich_vehicle(vehicle, include_recent_orders=False)
+
+
+@toros_router.delete("/api/toros/vehicles/{vehicle_id}")
+@toros_router.delete("/api/toros/vehicles/{vehicle_id}/")
+@toros_router.delete("/toros/vehicles/{vehicle_id}")
+@toros_router.delete("/toros/vehicles/{vehicle_id}/")
+def delete_toros_vehicle(
+    vehicle_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    """Aracı/plakayı arşivler (soft delete). Açık iş emri varsa 409 + iş emri bilgisi döner.
+
+    Geçmiş (kapanmış) iş emirleri ve faturalar bozulmaz; araç Arşiv ekranından geri yüklenebilir.
+    """
+    vehicle = (
+        db.query(models.TorosVehicle)
+        .filter(models.TorosVehicle.id == vehicle_id)
+        .with_for_update()
+        .first()
+    )
+    if not vehicle:
+        raise HTTPException(status_code=404, detail="Araç bulunamadı.")
+    open_wo = (
+        db.query(models.WorkOrder)
+        .filter(
+            or_(
+                models.WorkOrder.vehicle_id == vehicle.id,
+                models.WorkOrder.vehicle_plate == vehicle.plate,
+            ),
+            models.WorkOrder.status.notin_(["CLOSED", "CANCELLED"]),
+        )
+        .order_by(models.WorkOrder.id.desc())
+        .first()
+    )
+    if open_wo:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "VEHICLE_HAS_OPEN_WORK_ORDER",
+                "message": (
+                    f"{display_vehicle_plate(vehicle.plate)} plakalı aracın açık İş Emri "
+                    f"#{open_wo.order_number} var. Önce iş emrini kapatın, iptal edin veya silin."
+                ),
+                "work_order_id": open_wo.id,
+                "order_number": open_wo.order_number,
+            },
+        )
+    now = get_utc_now()
+    vehicle.is_deleted = True
+    vehicle.deleted_at = now
+    vehicle.updated_at = now
+    db.add(models.AuditLog(
+        user_id=current_user.id,
+        action="TOROS_VEHICLE_DELETED",
+        entity_name="toros_vehicles",
+        entity_id=vehicle.id,
+        details=f"Araç arşivlendi (soft delete): {vehicle.plate} {vehicle.brand} {vehicle.model}",
+        created_at=now,
+    ))
+    db.commit()
+    return {"status": "success", "message": f"{display_vehicle_plate(vehicle.plate)} plakalı araç arşivlendi."}
 
 
 # ==============================================================================
@@ -1342,7 +1625,17 @@ def create_work_order(
 
     # 2. Akıllı Araç Kaydı / Güncellemesi (toros_vehicles)
     norm_plate = format_plate(wo_in.plate or "")
-    vehicle = db.query(models.TorosVehicle).filter(models.TorosVehicle.plate == norm_plate).first()
+    vehicle = (
+        db.query(models.TorosVehicle)
+        .execution_options(include_deleted=True)
+        .filter(models.TorosVehicle.plate == norm_plate)
+        .first()
+    )
+    if vehicle is not None and vehicle.is_deleted:
+        # Arşivlenmiş plakaya yeni iş emri açılıyorsa araç otomatik geri yüklenir
+        vehicle.is_deleted = False
+        vehicle.deleted_at = None
+        vehicle.updated_at = now
 
     if not vehicle:
         vehicle = models.TorosVehicle(
@@ -1444,6 +1737,7 @@ def create_work_order(
         complaints=complaint_text,
         complaint=complaint_text,
         mileage_in=wo_in.mileage_in if wo_in.mileage_in is not None else vehicle.last_km,
+        next_service_km=wo_in.next_service_km,
         total_parts_amount=Decimal("0.00"),
         total_labor_amount=Decimal("0.00"),
         discount_amount=Decimal("0.00"),
@@ -1770,7 +2064,7 @@ def update_work_order_details(
     )
     if not wo:
         raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
-    is_admin = (current_user.role or "").lower() in ("admin", "patron")
+    is_admin = is_manager_or_owner(current_user)
     if wo.status == "CANCELLED":
         raise HTTPException(status_code=400, detail="İptal edilmiş iş emri düzenlenemez.")
     if wo.status == "CLOSED" and not is_admin:
@@ -1835,6 +2129,97 @@ def update_work_order_details(
             )
         wo.created_at = data["created_at"]
         changed.append("created_at")
+    if "next_service_km" in data:
+        wo.next_service_km = data["next_service_km"]
+        changed.append("next_service_km")
+
+    now_upd = get_utc_now()
+    outstanding_on_acc = (
+        max(Decimal("0.00"), to_decimal(to_decimal(wo.grand_total) - to_decimal(wo.paid_amount)))
+        if wo.payment_status == "ON_ACCOUNT"
+        else Decimal("0.00")
+    )
+    # Müşteri değiştir / kaldır (açık hesap borcu yeni müşteriye tutarlı taşınır)
+    if data.get("clear_customer"):
+        if outstanding_on_acc > Decimal("0.00"):
+            raise HTTPException(
+                status_code=400,
+                detail="Açık hesaba yazılmış iş emrinden müşteri kaldırılamaz; önce başka bir müşteriye devredin.",
+            )
+        wo.toros_customer_id = None
+        wo.customer_id = None
+        changed.append("customer_cleared")
+    elif data.get("toros_customer_id") is not None and data["toros_customer_id"] != wo.toros_customer_id:
+        new_tc = (
+            db.query(models.TorosCustomer)
+            .filter(
+                models.TorosCustomer.id == data["toros_customer_id"],
+                models.TorosCustomer.is_deleted == False,
+            )
+            .with_for_update()
+            .first()
+        )
+        if not new_tc:
+            raise HTTPException(status_code=404, detail="Seçilen Toros servis müşterisi bulunamadı.")
+        old_tc = None
+        if wo.toros_customer_id:
+            old_tc = (
+                db.query(models.TorosCustomer)
+                .filter(models.TorosCustomer.id == wo.toros_customer_id)
+                .with_for_update()
+                .first()
+            )
+        if outstanding_on_acc > Decimal("0.00"):
+            if old_tc is not None:
+                old_tc.balance = to_decimal(to_decimal(old_tc.balance) - outstanding_on_acc)
+                db.add(models.TorosCustomerTransaction(
+                    toros_customer_id=old_tc.id, work_order_id=wo.id, transaction_type="IADE",
+                    amount=outstanding_on_acc, payment_method="Müşteri Devri",
+                    description=f"İş Emri #{wo.order_number} açık hesabı {new_tc.full_name} carisine devredildi",
+                    user_id=current_user.id, created_at=now_upd,
+                ))
+            new_tc.balance = to_decimal(to_decimal(new_tc.balance) + outstanding_on_acc)
+            db.add(models.TorosCustomerTransaction(
+                toros_customer_id=new_tc.id, work_order_id=wo.id, transaction_type="BORCLANDIRMA",
+                amount=outstanding_on_acc, payment_method="Açık Hesap",
+                target_register="CARI_ACIK_HESAP",
+                description=f"İş Emri #{wo.order_number} açık hesabı devralındı",
+                user_id=current_user.id, created_at=now_upd,
+            ))
+        wo.toros_customer_id = new_tc.id
+        wo.customer_id = new_tc.linked_onpar_customer_id
+        wo.guest_customer_name = None
+        wo.guest_customer_phone = None
+        changed.append("toros_customer_id")
+    # Araç / plaka değiştir
+    if data.get("plate"):
+        new_plate = format_plate(data["plate"])
+        cur_plate = wo.vehicle_plate or (wo.vehicle.plate if wo.vehicle else None)
+        if new_plate and new_plate != cur_plate:
+            veh = (
+                db.query(models.TorosVehicle)
+                .execution_options(include_deleted=True)
+                .filter(models.TorosVehicle.plate == new_plate)
+                .first()
+            )
+            if veh is None:
+                veh = models.TorosVehicle(
+                    plate=new_plate,
+                    toros_customer_id=wo.toros_customer_id,
+                    brand="Belirtilmemiş",
+                    model="Belirtilmemiş",
+                    last_km=wo.mileage_in or 0,
+                    created_at=now_upd,
+                    updated_at=now_upd,
+                )
+                db.add(veh)
+                db.flush()
+            elif veh.is_deleted:
+                veh.is_deleted = False
+                veh.deleted_at = None
+            wo.vehicle_id = veh.id
+            wo.vehicle_plate = new_plate
+            changed.append(f"plate:{cur_plate}->{new_plate}")
 
     if not changed:
         return _enrich_work_order(wo, include_items=True)
@@ -1854,21 +2239,132 @@ def update_work_order_details(
     return _enrich_work_order(wo, include_items=True)
 
 
+def _reverse_work_order_payments(
+    db: Session,
+    wo: models.WorkOrder,
+    user_id: Optional[int],
+    now: datetime,
+    reason: str,
+) -> dict:
+    """İş emrinin tüm tahsilat/cari etkisini ters kayıtla geri alır (tek transaction içinde çağrılır).
+
+    - Her kasanın bu iş emrinden NET tuttuğu tutar (tahsilat ± mahsuplaşmış virman) OUT ile iade edilir.
+    - Bekleyen virmanlar iptal edilir.
+    - Açık hesaba yazılmış kalan, Toros müşteri carisinden IADE ile düşülür.
+    """
+    paid = to_decimal(wo.paid_amount)
+    onpar_paid = to_decimal(wo.onpar_kasa_paid_amount)
+    toros_paid = to_decimal(wo.toros_kasa_paid_amount)
+    if to_decimal(toros_paid + onpar_paid) < paid:
+        toros_paid = to_decimal(paid - onpar_paid)  # eski kayıtlar: kasa ayrımı yoksa TOROS_KASA
+
+    ic_txs = (
+        db.query(models.Intercompany_Transaction)
+        .filter(
+            models.Intercompany_Transaction.work_order_id == wo.id,
+            models.Intercompany_Transaction.status != "CANCELLED",
+        )
+        .with_for_update()
+        .all()
+    )
+    settled_t2o = sum(
+        (to_decimal(t.amount) for t in ic_txs
+         if t.status == "SETTLED" and t.source_company == "TOROS" and t.target_company == "ONPAR"),
+        Decimal("0.00"),
+    )
+    settled_o2t = sum(
+        (to_decimal(t.amount) for t in ic_txs
+         if t.status == "SETTLED" and t.source_company == "ONPAR" and t.target_company == "TOROS"),
+        Decimal("0.00"),
+    )
+    for t in ic_txs:
+        if t.status == "PENDING_SETTLEMENT":
+            t.status = "CANCELLED"
+            t.updated_at = now
+
+    refunds = {
+        "TOROS_KASA": to_decimal(toros_paid - settled_t2o + settled_o2t),
+        "ONPAR_KASA": to_decimal(onpar_paid + settled_t2o - settled_o2t),
+    }
+    for kasa_name in sorted(refunds.keys()):
+        amt = refunds[kasa_name]
+        if amt == Decimal("0.00"):
+            continue
+        kasa = get_or_create_kasa(db, kasa_name, for_update=True)
+        kasa.balance = to_decimal(to_decimal(kasa.balance) - amt)
+        kasa.updated_at = now
+        record_cash_transaction(
+            db,
+            kasa=kasa,
+            direction="OUT" if amt > Decimal("0.00") else "IN",
+            amount=abs(amt),
+            transaction_type="WORK_ORDER_PAYMENT_REVERSAL",
+            payment_method=wo.last_payment_method or "Nakit",
+            reference_type="work_order",
+            reference_id=wo.id,
+            description=f"İş Emri #{wo.order_number} tahsilatı ters kayıtla iptal edildi ({reason})",
+            user_id=user_id,
+            created_at=now,
+        )
+
+    on_account_reversed = Decimal("0.00")
+    if wo.payment_status == "ON_ACCOUNT" and wo.toros_customer_id:
+        outstanding = max(
+            Decimal("0.00"), to_decimal(to_decimal(wo.grand_total or wo.total_cost) - paid)
+        )
+        tc = (
+            db.query(models.TorosCustomer)
+            .filter(models.TorosCustomer.id == wo.toros_customer_id)
+            .with_for_update()
+            .first()
+        )
+        if tc is not None and outstanding > Decimal("0.00"):
+            tc.balance = to_decimal(to_decimal(tc.balance) - outstanding)
+            tc.updated_at = now
+            on_account_reversed = outstanding
+            db.add(models.TorosCustomerTransaction(
+                toros_customer_id=tc.id,
+                work_order_id=wo.id,
+                transaction_type="IADE",
+                amount=outstanding,
+                payment_method="Ters Kayıt",
+                target_register="CARI_ACIK_HESAP",
+                description=f"İş Emri #{wo.order_number} açık hesap borcu ters kayıtla iptal edildi ({reason})",
+                user_id=user_id,
+                created_at=now,
+            ))
+
+    wo.paid_amount = Decimal("0.00")
+    wo.toros_kasa_paid_amount = Decimal("0.00")
+    wo.onpar_kasa_paid_amount = Decimal("0.00")
+    wo.payment_status = "UNPAID"
+    return {
+        "toros_kasa_refund": float(refunds["TOROS_KASA"]),
+        "onpar_kasa_refund": float(refunds["ONPAR_KASA"]),
+        "on_account_reversed": float(on_account_reversed),
+    }
+
+
 @toros_router.delete("/api/toros/work-orders/{work_order_id}")
 @toros_router.delete("/api/toros/work-orders/{work_order_id}/")
 @toros_router.delete("/toros/work-orders/{work_order_id}")
 @toros_router.delete("/toros/work-orders/{work_order_id}/")
 def delete_work_order(
     work_order_id: int,
+    reverse_payments: bool = Query(
+        False,
+        description="True ise tahsilat/kasa/cari hareketleri ters kayıtla iptal edilip iş emri arşivlenir.",
+    ),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_admin),
 ):
-    """İş emri / servis geçmişi kaydını kalıcı siler (yalnız Yönetici/Patron).
+    """İş emrini arşivler (soft delete, yalnız Patron/Yönetici). Açık, işlemde veya teslim edilmiş olabilir.
 
-    Güvenlik kuralları (çift kayıt / kayıp hareket olmaması için):
-    - Tahsilat alınmış veya açık hesaba yazılmış kayıt silinemez (kasa/cari bütünlüğü).
     - Stoktan düşülmüş PART kalemleri OnPar stoğuna tek transaction'da iade edilir.
-    - Bekleyen virmanlar iptal, TOROS_VIRMAN satış kayıtları arşivlenir.
+    - Tahsilat/açık hesap varsa `reverse_payments=true` olmadan silinmez (400); onaylanırsa kasa ve
+      cari bakiye ters kayıtla geri alınır.
+    - TOROS_VIRMAN satış kayıtları arşivlenir, bekleyen virmanlar iptal edilir. Audit Log yazılır.
+    - Kayıt Arşiv ekranından geri yüklenebilir.
     """
     wo = (
         db.query(models.WorkOrder)
@@ -1878,14 +2374,7 @@ def delete_work_order(
     )
     if not wo:
         raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
-    if to_decimal(wo.paid_amount) > Decimal("0.00") or wo.payment_status == "ON_ACCOUNT":
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Tahsilat alınmış veya açık hesaba aktarılmış iş emri silinemez. "
-                "Kasa ve cari hareketlerinin bütünlüğü için kaydı düzenleyin veya iade/iptal işlemi yapın."
-            ),
-        )
+    has_money = to_decimal(wo.paid_amount) > Decimal("0.00") or wo.payment_status == "ON_ACCOUNT"
     settled = (
         db.query(models.Intercompany_Transaction)
         .filter(
@@ -1894,13 +2383,21 @@ def delete_work_order(
         )
         .count()
     )
-    if settled:
+    if (has_money or settled) and not reverse_payments:
         raise HTTPException(
             status_code=400,
-            detail="Mahsuplaşması tamamlanmış virmanı olan iş emri silinemez.",
+            detail=(
+                "Tahsilat alınmış veya açık hesaba aktarılmış iş emri silinemez. "
+                "Kasa ve cari bakiyeyi geri almak için 'Tahsilatı da Ters Kayıtla İptal Et ve Sil' "
+                "seçeneğini kullanın (reverse_payments=true)."
+            ),
         )
 
     now = get_utc_now()
+    reversal = None
+    if has_money or settled:
+        reversal = _reverse_work_order_payments(db, wo, current_user.id, now, "İş emri silindi")
+
     restored = 0
     deducted = sorted(
         [
@@ -1939,7 +2436,6 @@ def delete_work_order(
 
     item_ids = [it.id for it in (wo.items or [])]
     voided = _void_virman_sales_for_items(db, wo, item_ids, current_user.id, "İş emri silindi")
-    # Kalem bağı olmayan eski TOROS_VIRMAN kayıtları da arşivlensin
     for s in (
         db.query(models.SaleRecord)
         .filter(
@@ -1955,46 +2451,292 @@ def delete_work_order(
 
     for vtx in (
         db.query(models.Intercompany_Transaction)
-        .filter(models.Intercompany_Transaction.work_order_id == wo.id)
+        .filter(
+            models.Intercompany_Transaction.work_order_id == wo.id,
+            models.Intercompany_Transaction.status == "PENDING_SETTLEMENT",
+        )
         .with_for_update()
         .all()
     ):
-        if vtx.status == "PENDING_SETTLEMENT":
-            vtx.status = "CANCELLED"
-            vtx.updated_at = now
-        vtx.work_order_id = None
-
-    for s in db.query(models.SaleRecord).filter(models.SaleRecord.work_order_id == wo.id).all():
-        s.work_order_id = None
-        s.work_order_item_id = None
-    for t in (
-        db.query(models.TorosCustomerTransaction)
-        .filter(models.TorosCustomerTransaction.work_order_id == wo.id)
-        .all()
-    ):
-        t.work_order_id = None
+        vtx.status = "CANCELLED"
+        vtx.updated_at = now
 
     order_number = wo.order_number
     plate = wo.vehicle_plate
+    wo.is_deleted = True
+    wo.deleted_at = now
+    wo.deleted_by_user_id = current_user.id
+    wo.updated_at = now
     db.add(models.AuditLog(
         user_id=current_user.id,
         action="WORK_ORDER_DELETED",
         entity_name="work_orders",
         entity_id=wo.id,
-        details=(
-            f"İş Emri #{order_number} ({plate or '-'}) silindi. "
-            f"İade edilen stok: {restored} adet, arşivlenen virman satışı: {voided}."
-        ),
+        details=json.dumps({
+            "order_number": order_number,
+            "plate": plate,
+            "status": wo.status,
+            "grand_total": str(to_decimal(wo.grand_total)),
+            "restored_stock_units": restored,
+            "voided_virman_sales": voided,
+            "payment_reversal": reversal,
+        }, ensure_ascii=False),
         created_at=now,
     ))
-    db.delete(wo)
     db.commit()
     return {
         "status": "success",
-        "message": f"İş Emri #{order_number} silindi.",
+        "message": f"İş Emri #{order_number} silindi (arşivlendi).",
         "restored_stock_units": restored,
         "voided_virman_sales": voided,
+        "payment_reversal": reversal,
     }
+
+
+@toros_router.put("/api/toros/work-orders/{work_order_id}/items/{item_id}", response_model=WorkOrderDetailResponse)
+@toros_router.put("/toros/work-orders/{work_order_id}/items/{item_id}", response_model=WorkOrderDetailResponse)
+@toros_router.patch("/api/toros/work-orders/{work_order_id}/items/{item_id}", response_model=WorkOrderDetailResponse)
+@toros_router.patch("/toros/work-orders/{work_order_id}/items/{item_id}", response_model=WorkOrderDetailResponse)
+def update_work_order_item(
+    work_order_id: int,
+    item_id: int,
+    upd: WorkOrderItemUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Kalem bazlı özel fiyat / adet / satır indirimi (% veya ₺). Katalog fiyatı DEĞİŞMEZ.
+
+    Kapanmış veya tahsilatı alınmış iş emrinde yalnız Patron/Yönetici düzenleyebilir; tutar farkı
+    kasa/cari ile otomatik senkronize edilir.
+    """
+    wo = db.query(models.WorkOrder).filter(models.WorkOrder.id == work_order_id).with_for_update().first()
+    if not wo:
+        raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
+    if wo.status == "CANCELLED":
+        raise HTTPException(status_code=400, detail="İptal edilmiş iş emri düzenlenemez.")
+    manager = is_manager_or_owner(current_user)
+    locked = wo.status == "CLOSED" or to_decimal(wo.paid_amount) > Decimal("0.00") or wo.payment_status == "ON_ACCOUNT"
+    if locked and not manager:
+        raise HTTPException(
+            status_code=403,
+            detail="Teslim edilmiş veya tahsilatı alınmış iş emrinde fiyatı yalnızca Patron/Yönetici düzeltebilir.",
+        )
+    item = (
+        db.query(models.WorkOrderItem)
+        .filter(models.WorkOrderItem.id == item_id, models.WorkOrderItem.work_order_id == wo.id)
+        .with_for_update()
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="Kalem bulunamadı.")
+
+    now = get_utc_now()
+    old_grand = to_decimal(wo.grand_total)
+    old_total = to_decimal(item.total_price)
+    old_unit = to_decimal(item.unit_price)
+    new_qty = to_decimal(upd.quantity, "1.00") if upd.quantity is not None else to_decimal(item.quantity, "1.00")
+    if item.item_type == "PART" and upd.quantity is not None:
+        if new_qty < Decimal("1.00") or new_qty != new_qty.to_integral_value():
+            raise HTTPException(status_code=400, detail="Yedek parça miktarı en az 1 ve tam sayı olmalıdır.")
+        old_qty_int = int(to_decimal(item.quantity))
+        diff_qty = int(new_qty) - old_qty_int
+        ref_pid = item.spare_part_id or item.product_id
+        if diff_qty != 0 and item.stock_deducted and ref_pid:
+            part = db.query(models.SparePart).filter(models.SparePart.id == ref_pid).with_for_update().first()
+            if part is not None:
+                if diff_qty > 0 and part.stock_quantity < diff_qty:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Yetersiz stok! '{part.name}' için mevcut stok: {part.stock_quantity}",
+                    )
+                part.stock_quantity = part.stock_quantity - diff_qty
+                part.updated_at = now
+    unit = to_decimal(upd.unit_price) if upd.unit_price is not None else old_unit
+    try:
+        gross, disc, net = compute_line_total(unit, new_qty, upd.discount_mode, upd.discount_value)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    if disc > Decimal("0.00") and new_qty > Decimal("0.00"):
+        unit = to_decimal(net / new_qty)
+        net = to_decimal(unit * new_qty)
+    if item.item_type == "PART" and item.unit_cost is not None:
+        enforce_discount_policy(
+            db, current_user,
+            gross=to_decimal(to_decimal(item.spare_part.sell_price if item.spare_part else old_unit) * new_qty),
+            net=net,
+            cost=to_decimal(to_decimal(item.unit_cost) * new_qty),
+            allow_below_cost=bool(upd.allow_below_cost),
+        )
+    if upd.description is not None and upd.description.strip():
+        item.description = upd.description.strip()
+    item.quantity = new_qty
+    item.unit_price = unit
+    item.total_price = net
+    db.flush()
+    db.refresh(wo)
+    recalculate_work_order_totals(wo)
+    sync_info = _sync_work_order_money_after_total_change(db, wo, old_grand, current_user.id, now)
+    db.add(models.AuditLog(
+        user_id=current_user.id,
+        action="WORK_ORDER_ITEM_PRICE_CHANGED",
+        entity_name="work_order_items",
+        entity_id=item.id,
+        details=json.dumps({
+            "work_order": wo.order_number,
+            "item": item.description,
+            "old_unit_price": str(old_unit),
+            "new_unit_price": str(unit),
+            "old_total": str(old_total),
+            "new_total": str(net),
+            "old_grand_total": str(old_grand),
+            "new_grand_total": str(to_decimal(wo.grand_total)),
+            "sync": sync_info,
+        }, ensure_ascii=False),
+        created_at=now,
+    ))
+    db.commit()
+    db.refresh(wo)
+    return _enrich_work_order(wo, include_items=True)
+
+
+def _sync_work_order_money_after_total_change(
+    db: Session,
+    wo: models.WorkOrder,
+    old_grand: Decimal,
+    user_id: Optional[int],
+    now: datetime,
+) -> dict:
+    """Genel toplam değiştikten sonra kasa/cari bakiyeyi tutarlı hale getirir.
+
+    - Açık hesap (ON_ACCOUNT): toplam farkı Toros müşteri carisine yansıtılır.
+    - Tahsil edilen tutar yeni toplamı aşıyorsa fazlası son tahsilat kasasından iade edilir (OUT).
+    - Yeni toplam tahsilatı aşıyorsa durum PARTIAL olur (kalan tahsil edilir).
+    """
+    new_grand = to_decimal(wo.grand_total)
+    diff = to_decimal(new_grand - to_decimal(old_grand))
+    info = {"diff": str(diff), "cari_delta": "0.00", "kasa_refund": "0.00"}
+    if diff == Decimal("0.00"):
+        return info
+    paid = to_decimal(wo.paid_amount)
+    if wo.payment_status == "ON_ACCOUNT" and wo.toros_customer_id:
+        tc = db.query(models.TorosCustomer).filter(models.TorosCustomer.id == wo.toros_customer_id).with_for_update().first()
+        old_out = max(Decimal("0.00"), to_decimal(to_decimal(old_grand) - paid))
+        new_out = max(Decimal("0.00"), to_decimal(new_grand - paid))
+        cari_delta = to_decimal(new_out - old_out)
+        if tc is not None and cari_delta != Decimal("0.00"):
+            tc.balance = to_decimal(to_decimal(tc.balance) + cari_delta)
+            tc.updated_at = now
+            db.add(models.TorosCustomerTransaction(
+                toros_customer_id=tc.id,
+                work_order_id=wo.id,
+                transaction_type="BORCLANDIRMA" if cari_delta > 0 else "IADE",
+                amount=abs(cari_delta),
+                payment_method="Tutar Düzeltme",
+                target_register="CARI_ACIK_HESAP",
+                description=f"İş Emri #{wo.order_number} tutar düzeltmesi: {to_decimal(old_grand)} -> {new_grand} TL",
+                user_id=user_id,
+                created_at=now,
+            ))
+            info["cari_delta"] = str(cari_delta)
+        if new_out <= Decimal("0.00") and paid >= new_grand:
+            wo.payment_status = "PAID"
+    if paid > new_grand:
+        refund = to_decimal(paid - new_grand)
+        reg = wo.last_payment_register if wo.last_payment_register in ("TOROS_KASA", "ONPAR_KASA") else "TOROS_KASA"
+        kasa = get_or_create_kasa(db, reg, for_update=True)
+        kasa.balance = to_decimal(to_decimal(kasa.balance) - refund)
+        kasa.updated_at = now
+        record_cash_transaction(
+            db, kasa=kasa, direction="OUT", amount=refund,
+            transaction_type="WORK_ORDER_PRICE_ADJUST_REFUND",
+            payment_method=wo.last_payment_method or "Nakit",
+            reference_type="work_order", reference_id=wo.id,
+            description=f"İş Emri #{wo.order_number} tutar düzeltmesi fazla tahsilat iadesi",
+            user_id=user_id, created_at=now,
+        )
+        wo.paid_amount = new_grand
+        if reg == "ONPAR_KASA":
+            wo.onpar_kasa_paid_amount = max(Decimal("0.00"), to_decimal(to_decimal(wo.onpar_kasa_paid_amount) - refund))
+        else:
+            wo.toros_kasa_paid_amount = max(Decimal("0.00"), to_decimal(to_decimal(wo.toros_kasa_paid_amount) - refund))
+        if wo.payment_status != "ON_ACCOUNT":
+            wo.payment_status = "PAID"
+        info["kasa_refund"] = str(refund)
+    if paid > Decimal("0.00") or wo.status == "CLOSED":
+        _reconcile_work_order_intercompany_and_sales(
+            db, wo, wo.last_payment_method or "Nakit", user_id, now
+        )
+    return info
+
+
+@toros_router.put("/api/toros/work-orders/{work_order_id}/pricing", response_model=WorkOrderDetailResponse)
+@toros_router.put("/toros/work-orders/{work_order_id}/pricing", response_model=WorkOrderDetailResponse)
+@toros_router.post("/api/toros/work-orders/{work_order_id}/pricing", response_model=WorkOrderDetailResponse)
+@toros_router.post("/toros/work-orders/{work_order_id}/pricing", response_model=WorkOrderDetailResponse)
+def update_work_order_pricing(
+    work_order_id: int,
+    upd: WorkOrderPricingUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """3 Modlu Genel İndirim & Bakiye Düzeltme (Mod A %, Mod B ₺, Mod C Anlaşılan Son Tutar).
+
+    Mod C'de aradaki fark otomatik `discount_amount` olarak kaydedilir; son tutar ara toplamdan
+    büyükse fark negatif iskonto (ek ücret) olarak tutarlı işlenir. Teslim edilmiş/tahsil edilmiş
+    iş emrinde yalnız Patron/Yönetici; kasa ve cari farkı otomatik senkronize edilir.
+    """
+    wo = db.query(models.WorkOrder).filter(models.WorkOrder.id == work_order_id).with_for_update().first()
+    if not wo:
+        raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
+    if wo.status == "CANCELLED":
+        raise HTTPException(status_code=400, detail="İptal edilmiş iş emri düzenlenemez.")
+    manager = is_manager_or_owner(current_user)
+    locked = wo.status == "CLOSED" or to_decimal(wo.paid_amount) > Decimal("0.00") or wo.payment_status == "ON_ACCOUNT"
+    if locked and not manager:
+        raise HTTPException(
+            status_code=403,
+            detail="Teslim edilmiş veya tahsilatı alınmış iş emrinde tutarı yalnızca Patron/Yönetici düzeltebilir.",
+        )
+    subtotal = to_decimal(
+        sum((to_decimal(i.total_price) for i in (wo.items or [])), Decimal("0.00"))
+    )
+    try:
+        new_discount = compute_discount(subtotal, upd.mode, upd.value)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    new_net = to_decimal(subtotal - new_discount)
+    enforce_discount_policy(
+        db, current_user, gross=subtotal, net=new_net, cost=_work_order_cost(wo),
+        allow_below_cost=bool(upd.allow_below_cost),
+    )
+    now = get_utc_now()
+    old_grand = to_decimal(wo.grand_total)
+    old_discount = to_decimal(wo.discount_amount)
+    wo.discount_amount = new_discount
+    recalculate_work_order_totals(wo)
+    sync_info = _sync_work_order_money_after_total_change(db, wo, old_grand, current_user.id, now)
+    db.add(models.AuditLog(
+        user_id=current_user.id,
+        action="WORK_ORDER_PRICING_ADJUSTED",
+        entity_name="work_orders",
+        entity_id=wo.id,
+        details=json.dumps({
+            "order_number": wo.order_number,
+            "mode": upd.mode,
+            "value": str(to_decimal(upd.value)),
+            "subtotal": str(subtotal),
+            "old_discount": str(old_discount),
+            "new_discount": str(new_discount),
+            "old_grand_total": str(old_grand),
+            "new_grand_total": str(to_decimal(wo.grand_total)),
+            "note": (upd.note or "").strip() or None,
+            "sync": sync_info,
+        }, ensure_ascii=False),
+        created_at=now,
+    ))
+    db.commit()
+    db.refresh(wo)
+    return _enrich_work_order(wo, include_items=True)
 
 
 # ==============================================================================
@@ -2024,7 +2766,7 @@ def update_work_order_status(
     old_status = wo.status
     new_status = status_in.status.value
     now = get_utc_now()
-    is_admin = (current_user.role or "").lower() in ("admin", "patron")
+    is_admin = is_manager_or_owner(current_user)
 
     if old_status == "CANCELLED" and new_status != "CANCELLED":
         raise HTTPException(
@@ -2156,37 +2898,24 @@ def update_work_order_status(
     return _enrich_work_order(wo, include_items=True)
 
 
-@toros_router.post("/api/toros/work-orders/{work_order_id}/payment", response_model=WorkOrderPaymentResponse)
-@toros_router.post("/toros/work-orders/{work_order_id}/payment", response_model=WorkOrderPaymentResponse)
-def record_work_order_payment(
-    work_order_id: int,
-    pay_in: WorkOrderPaymentCreate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+def _apply_work_order_payment(
+    db: Session,
+    wo: models.WorkOrder,
+    amount,
+    payment_method: Optional[str],
+    target_register: Optional[str],
+    description: Optional[str],
+    user_id: Optional[int],
+    now: datetime,
 ):
-    """
-    Çift Kasa Toros Servis Tahsilatı (Faz 8):
-    - TOROS_KASA: Tutar TOROS_KASA'ya girer; OnPar parça bedeli kadar TOROS -> ONPAR bekleyen virman oluşur.
-    - ONPAR_KASA: Tutar doğrudan ONPAR_KASA'ya girer; OnPar parça bedeli anında OnPar Satış Defterine
-      (TOROS_VIRMAN) işlenir; kalan işçilik/Toros payı kadar ONPAR -> TOROS (ters virman) oluşur.
-    - Açık Hesap: toros_customers.balance borçlandırılır.
-    """
-    wo = (
-        db.query(models.WorkOrder)
-        .filter(models.WorkOrder.id == work_order_id)
-        .with_for_update()
-        .first()
-    )
-    if not wo:
-        raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
-    if wo.status == "CANCELLED":
-        raise HTTPException(status_code=400, detail="İptal edilmiş iş emrine tahsilat işlenemez.")
+    """Tek bir tahsilat/açık hesap satırını iş emrine uygular (commit etmez).
 
-    now = get_utc_now()
-    amount_dec = to_decimal(pay_in.amount)
-    method = (pay_in.payment_method or "Nakit").strip()
+    Dönüş: (method, target_reg, amount_dec, is_on_account, tc_new_bal, created_ic_tx)
+    """
+    amount_dec = to_decimal(amount)
+    method = (payment_method or "Nakit").strip()
     is_on_account = method.lower() in ("açık hesap", "acik hesap", "veresiye", "on_account")
-    target_reg = "CARI_ACIK_HESAP" if is_on_account else _normalize_target_register(pay_in.target_register)
+    target_reg = "CARI_ACIK_HESAP" if is_on_account else _normalize_target_register(target_register)
 
     grand = to_decimal(wo.grand_total or wo.total_cost)
     already_paid = to_decimal(wo.paid_amount)
@@ -2238,8 +2967,8 @@ def record_work_order_payment(
             amount=amount_dec,
             payment_method="Açık Hesap",
             target_register="CARI_ACIK_HESAP",
-            description=pay_in.description or f"İş Emri #{wo.order_number} ({wo.vehicle_plate}) Servis Açık Hesap",
-            user_id=current_user.id,
+            description=description or f"İş Emri #{wo.order_number} ({wo.vehicle_plate}) Servis Açık Hesap",
+            user_id=user_id,
             created_at=now,
         ))
     else:
@@ -2261,10 +2990,10 @@ def record_work_order_payment(
             reference_type="work_order",
             reference_id=wo.id,
             description=(
-                (pay_in.description or f"İş Emri #{wo.order_number} ({wo.vehicle_plate or '-'}) Servis Tahsilatı")
+                (description or f"İş Emri #{wo.order_number} ({wo.vehicle_plate or '-'}) Servis Tahsilatı")
                 + reg_suffix
             ).strip(),
-            user_id=current_user.id,
+            user_id=user_id,
             created_at=now,
         )
 
@@ -2305,14 +3034,110 @@ def record_work_order_payment(
                     amount=amount_dec,
                     payment_method=method,
                     target_register=target_reg,
-                    description=pay_in.description or f"İş Emri #{wo.order_number} ({wo.vehicle_plate}) Servis Tahsilatı ({target_reg})",
-                    user_id=current_user.id,
+                    description=description or f"İş Emri #{wo.order_number} ({wo.vehicle_plate}) Servis Tahsilatı ({target_reg})",
+                    user_id=user_id,
                     created_at=now,
                 ))
 
         created_ic_tx = _reconcile_work_order_intercompany_and_sales(
-            db, wo, method, current_user.id, now
+            db, wo, method, user_id, now
         )
+
+    return method, target_reg, amount_dec, is_on_account, tc_new_bal, created_ic_tx
+
+
+@toros_router.post("/api/toros/work-orders/{work_order_id}/payment", response_model=WorkOrderPaymentResponse)
+@toros_router.post("/toros/work-orders/{work_order_id}/payment", response_model=WorkOrderPaymentResponse)
+def record_work_order_payment(
+    work_order_id: int,
+    pay_in: WorkOrderPaymentCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """
+    Çift Kasa Toros Servis Tahsilatı (Faz 8):
+    - TOROS_KASA: Tutar TOROS_KASA'ya girer; OnPar parça bedeli kadar TOROS -> ONPAR bekleyen virman oluşur.
+    - ONPAR_KASA: Tutar doğrudan ONPAR_KASA'ya girer; OnPar parça bedeli anında OnPar Satış Defterine
+      (TOROS_VIRMAN) işlenir; kalan işçilik/Toros payı kadar ONPAR -> TOROS (ters virman) oluşur.
+    - Açık Hesap: toros_customers.balance borçlandırılır.
+    """
+    wo = (
+        db.query(models.WorkOrder)
+        .filter(models.WorkOrder.id == work_order_id)
+        .with_for_update()
+        .first()
+    )
+    if not wo:
+        raise HTTPException(status_code=404, detail="İş emri bulunamadı.")
+    if wo.status == "CANCELLED":
+        raise HTTPException(status_code=400, detail="İptal edilmiş iş emrine tahsilat işlenemez.")
+
+    now = get_utc_now()
+    splits = []
+    if pay_in.payments:
+        grand0 = to_decimal(wo.grand_total or wo.total_cost)
+        remaining0 = max(Decimal("0.00"), to_decimal(grand0 - to_decimal(wo.paid_amount)))
+        try:
+            clean, _rem = split_payment(
+                remaining0, [(p.payment_method, p.amount) for p in pay_in.payments]
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        reg_by_method = {}
+        for p in pay_in.payments:
+            reg_by_method.setdefault((p.payment_method or "Nakit").strip() or "Nakit", p.target_register)
+        for m, a in clean:
+            splits.append((m, a, reg_by_method.get(m) or pay_in.target_register))
+    elif pay_in.amount is not None:
+        splits.append((pay_in.payment_method, pay_in.amount, pay_in.target_register))
+
+    method = (pay_in.payment_method or "Nakit").strip()
+    target_reg = pay_in.target_register
+    processed = Decimal("0.00")
+    tc_new_bal = None
+    created_ic_tx: Optional[models.Intercompany_Transaction] = None
+    is_on_account = False
+    on_account_amount = Decimal("0.00")
+    methods_used = []
+    for sm, sa, sreg in splits:
+        m_used, reg_used, amt_used, on_acc, tc_bal, ic_tx = _apply_work_order_payment(
+            db, wo, sa, sm, sreg, pay_in.description, current_user.id, now
+        )
+        processed = to_decimal(processed + amt_used)
+        methods_used.append(m_used)
+        target_reg = reg_used
+        if tc_bal is not None:
+            tc_new_bal = tc_bal
+        if ic_tx is not None:
+            created_ic_tx = ic_tx
+        if on_acc:
+            is_on_account = True
+            on_account_amount = to_decimal(on_account_amount + amt_used)
+
+    if pay_in.remainder_to_account:
+        grand1 = to_decimal(wo.grand_total or wo.total_cost)
+        rem1 = max(Decimal("0.00"), to_decimal(grand1 - to_decimal(wo.paid_amount)))
+        if rem1 > Decimal("0.00") and wo.payment_status != "ON_ACCOUNT":
+            _m, reg_used, amt_used, _oa, tc_bal, _ic = _apply_work_order_payment(
+                db, wo, rem1, "Açık Hesap", None,
+                (pay_in.description or f"İş Emri #{wo.order_number} kısmi tahsilat kalanı cariye yazıldı"),
+                current_user.id, now,
+            )
+            processed = to_decimal(processed + amt_used)
+            methods_used.append("Açık Hesap")
+            on_account_amount = to_decimal(on_account_amount + amt_used)
+            if tc_bal is not None:
+                tc_new_bal = tc_bal
+            if not splits:
+                is_on_account = True
+                target_reg = reg_used
+    if not splits and not pay_in.remainder_to_account:
+        raise HTTPException(status_code=400, detail="Tahsil edilecek tutar bulunamadı.")
+    if len(set(methods_used)) > 1:
+        method = "Karma (" + " + ".join(dict.fromkeys(methods_used)) + ")"
+    elif methods_used:
+        method = methods_used[0]
+    amount_dec = processed
 
     if pay_in.close_order and wo.status != "CLOSED":
         wo.status = "CLOSED"
@@ -2358,6 +3183,7 @@ def record_work_order_payment(
         onpar_kasa_new_balance=onpar_kasa_bal if not is_on_account else None,
         toros_customer_new_balance=tc_new_bal,
         intercompany_transaction_id=created_ic_tx.id if created_ic_tx else None,
+        on_account_amount=float(on_account_amount) if on_account_amount > Decimal("0.00") else None,
     )
 
 
@@ -2368,12 +3194,13 @@ def record_work_order_payment(
 def get_work_order_invoice_pdf(
     work_order_id: int,
     response_format: Optional[str] = Query(None, description="'url' verilirse statik indirme URL'ini JSON döner."),
+    show_discount: Optional[bool] = Query(None, description="Belgede İskonto Satırını Göster"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """'TOROS TAMİRHANE SERVİS FORMU' PDF dosyasını üretir ve döner."""
     try:
-        file_path, static_url, _ = generate_toros_work_order_pdf(db=db, work_order_id=work_order_id)
+        file_path, static_url, _ = generate_toros_work_order_pdf(db=db, work_order_id=work_order_id, show_discount=show_discount)
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
     except Exception as exc:

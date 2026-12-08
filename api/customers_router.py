@@ -21,7 +21,9 @@ from api.deps import (
 )
 from database import get_db
 from models import to_decimal
-from schemas.onpar import CustomerCreate, CustomerResponse, TransactionCreate
+from schemas.onpar import BalanceAdjustRequest, CustomerCreate, CustomerResponse, TransactionCreate
+from decimal import Decimal
+import json
 from services.pdf_generator import generate_onpar_sale_receipt_pdf
 
 customers_router = APIRouter(tags=["OnPar Müşteri Carileri & Tahsilat"])
@@ -115,6 +117,22 @@ def add_customer_transaction(
 
     now = datetime.now(timezone.utc)
     amount_dec = to_decimal(trans_in.amount)
+    # İskonto / Yuvarlama ile kapatma: yalnız TAHSILAT'ta; kasaya girmez, bakiyeden düşer
+    discount_dec = (
+        to_decimal(trans_in.discount_amount)
+        if tx_type == "TAHSILAT" and trans_in.discount_amount
+        else Decimal("0.00")
+    )
+    if discount_dec > Decimal("0.00"):
+        db.add(
+            models.CustomerTransaction(
+                customer_id=cust.id,
+                transaction_type="ISKONTO",
+                ledger_type=target_ledger,
+                amount=discount_dec,
+                description=f"Tahsilat İskontosu / Yuvarlama ({trans_in.description or 'Cari kapatma'})",
+            )
+        )
     new_trans = models.CustomerTransaction(
         customer_id=cust.id,
         transaction_type=tx_type,
@@ -127,7 +145,7 @@ def add_customer_transaction(
     if target_ledger == "TOROS":
         cur_bal = to_decimal(cust.toros_balance)
         if tx_type in ("TAHSILAT", "IADE"):
-            cust.toros_balance = to_decimal(cur_bal - amount_dec)
+            cust.toros_balance = to_decimal(cur_bal - amount_dec - discount_dec)
         elif tx_type == "BORCLANDIRMA":
             cust.toros_balance = to_decimal(cur_bal + amount_dec)
         if tx_type == "TAHSILAT":
@@ -176,7 +194,7 @@ def add_customer_transaction(
     else:
         cur_bal = to_decimal(cust.onpar_balance)
         if tx_type in ("TAHSILAT", "IADE"):
-            cust.onpar_balance = to_decimal(cur_bal - amount_dec)
+            cust.onpar_balance = to_decimal(cur_bal - amount_dec - discount_dec)
         elif tx_type == "BORCLANDIRMA":
             cust.onpar_balance = to_decimal(cur_bal + amount_dec)
         if tx_type == "TAHSILAT":
@@ -230,12 +248,15 @@ def add_customer_transaction(
         "customers",
         current_user.id,
         cust.id,
-        f"Cari #{cust.id} ({cust.name}) {target_ledger} {tx_type}: {amount_dec} TL",
+        f"Cari #{cust.id} ({cust.name}) {target_ledger} {tx_type}: {amount_dec} TL"
+        + (f" | İskonto/Yuvarlama: {discount_dec} TL" if discount_dec > Decimal("0.00") else ""),
         get_client_ip(req),
     )
     return {
         "status": "success",
-        "message": f"{amount_dec} TL işlem kaydedildi",
+        "message": f"{amount_dec} TL işlem kaydedildi"
+        + (f" (+{discount_dec} TL iskonto/yuvarlama)" if discount_dec > Decimal("0.00") else ""),
+        "discount_amount": float(discount_dec),
         "onpar_balance": float(to_decimal(cust.onpar_balance)),
         "toros_balance": float(to_decimal(cust.toros_balance)),
         "new_balance": float(to_decimal(cust.balance)),
@@ -426,6 +447,7 @@ def delete_customer(
         raise HTTPException(status_code=404, detail="Müşteri bulunamadı")
 
     cust.is_deleted = True
+    cust.deleted_at = datetime.now(timezone.utc)
     db.commit()
     log_audit_trail(
         db,
@@ -437,3 +459,77 @@ def delete_customer(
         get_client_ip(req),
     )
     return {"status": "success", "message": "Müşteri silindi"}
+
+
+@customers_router.post("/api/customers/{customer_id}/balance-adjust")
+@customers_router.post("/api/customers/{customer_id}/balance-adjust/")
+@customers_router.post("/customers/{customer_id}/balance-adjust")
+def adjust_customer_balance(
+    customer_id: int,
+    adj_in: BalanceAdjustRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+    req: Request = None,
+):
+    """Patron: Cari Bakiye Düzelt (Borç/Alacak Ayarla). Kasa etkilenmez; zorunlu not + Audit Log."""
+    cust = (
+        db.query(models.Customer)
+        .filter(models.Customer.id == customer_id, models.Customer.is_deleted == False)
+        .with_for_update()
+        .first()
+    )
+    if not cust:
+        raise HTTPException(status_code=404, detail="Müşteri bulunamadı")
+    ledger = (adj_in.ledger_type or "ONPAR").strip().upper()
+    if ledger not in ("ONPAR", "TOROS"):
+        ledger = "ONPAR"
+    attr = "toros_balance" if ledger == "TOROS" else "onpar_balance"
+    old_bal = to_decimal(getattr(cust, attr))
+    if adj_in.new_balance is not None:
+        new_bal = to_decimal(adj_in.new_balance)
+    elif adj_in.delta is not None:
+        new_bal = to_decimal(old_bal + to_decimal(adj_in.delta))
+    else:
+        raise HTTPException(status_code=400, detail="new_balance veya delta alanlarından biri zorunludur.")
+    diff = to_decimal(new_bal - old_bal)
+    if diff != Decimal("0.00"):
+        setattr(cust, attr, new_bal)
+        db.add(
+            models.CustomerTransaction(
+                customer_id=cust.id,
+                transaction_type="BAKIYE_DUZELTME",
+                ledger_type=ledger,
+                amount=abs(diff),
+                description=(
+                    f"Cari Bakiye Düzeltme ({'Borç +' if diff > 0 else 'Alacak -'}{abs(diff)} TL): "
+                    f"{adj_in.note.strip()}"
+                ),
+            )
+        )
+        db.commit()
+        log_audit_trail(
+            db,
+            "CUSTOMER_BALANCE_ADJUSTED",
+            "customers",
+            current_user.id,
+            cust.id,
+            {
+                "customer": cust.name,
+                "ledger": ledger,
+                "old_balance": str(old_bal),
+                "new_balance": str(new_bal),
+                "diff": str(diff),
+                "note": adj_in.note.strip(),
+            },
+            get_client_ip(req),
+        )
+    db.refresh(cust)
+    return {
+        "status": "success",
+        "message": "Cari bakiye düzeltildi." if diff != Decimal("0.00") else "Bakiye değişmedi.",
+        "ledger_type": ledger,
+        "old_balance": float(old_bal),
+        "new_balance": float(to_decimal(getattr(cust, attr))),
+        "onpar_balance": float(to_decimal(cust.onpar_balance)),
+        "toros_balance": float(to_decimal(cust.toros_balance)),
+    }

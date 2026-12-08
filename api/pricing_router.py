@@ -8,7 +8,10 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime, timezone
 
+import asyncio
 from decimal import Decimal
+
+from pydantic import BaseModel
 import models
 from models import to_decimal
 from database import get_db
@@ -429,3 +432,51 @@ def trigger_agent_manual_run(
         "status": "started",
         "message": f"Otonom Fiyat ve Fırsat Ajanı arka planda başlatıldı{mode_text}. Sonuçlar bildirimle iletilecektir."
     }
+
+
+# =====================================================================
+# 5. MANUEL CANLI FİYAT ARAŞTIRMASI ("Şimdi Fiyat Tara")
+# =====================================================================
+
+class PriceResearchRequest(BaseModel):
+    spare_part_id: Optional[int] = None
+    oem_code: Optional[str] = None
+    brand: Optional[str] = None
+    part_name: Optional[str] = None
+    force_refresh: Optional[bool] = False
+
+
+@pricing_router.post("/api/pricing/research")
+@pricing_router.post("/api/pricing/research/")
+@pricing_router.post("/pricing/research")
+@pricing_router.post("/pricing/research/")
+async def research_market_price(
+    payload: PriceResearchRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """3 katmanlı ajanla tek parça için canlı Min/Medyan/Max + kaynak raporu (katalog fiyatı değişmez)."""
+    oem, brand, name = payload.oem_code, payload.brand, payload.part_name
+    catalog_buy = catalog_sell = None
+    if payload.spare_part_id:
+        part = db.query(models.SparePart).filter(models.SparePart.id == payload.spare_part_id).first()
+        if not part:
+            raise HTTPException(status_code=404, detail="Parça bulunamadı.")
+        oem = oem or part.oem_code
+        brand = brand or part.brand
+        name = name or part.name
+        catalog_buy = float(to_decimal(part.buy_price))
+        catalog_sell = float(to_decimal(part.sell_price))
+    if not (oem or name):
+        raise HTTPException(status_code=400, detail="OEM kodu veya parça adı gerekli.")
+    from config.settings import settings as _settings
+    from services.market_price_agent import research_prices
+
+    result = await asyncio.to_thread(
+        research_prices, oem, brand, name, _settings.GEMINI_API_KEY, not bool(payload.force_refresh)
+    )
+    result["catalog_buy_price"] = catalog_buy
+    result["catalog_sell_price"] = catalog_sell
+    if result.get("median") and catalog_buy:
+        result["change_percent_vs_buy"] = round((result["median"] - catalog_buy) / catalog_buy * 100, 2)
+    return result

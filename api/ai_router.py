@@ -19,7 +19,7 @@ from google import genai
 import models
 from config.settings import settings
 from database import SessionLocal, get_db
-from api.deps import get_current_user, require_admin
+from api.deps import get_current_user, is_manager_or_owner, require_admin
 from schemas.onpar import SmartBarcodeRequest
 from services.llm_extractor import (
     GeminiServiceError,
@@ -273,7 +273,7 @@ async def get_ai_report_job_status(
             detail="Belirtilen job_id ile eşleşen bir analiz görevi bulunamadı.",
         )
 
-    is_admin = (current_user.role or "").lower() in ("admin", "patron")
+    is_admin = is_manager_or_owner(current_user)
     if job.get("user_id") != current_user.id and not is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -296,65 +296,36 @@ async def get_ai_report_job_status(
 @ai_router.post("/ai/smart-barcode/")
 def ai_smart_barcode(
     payload: SmartBarcodeRequest,
+    db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """
-    Barkod ve opsiyonel ipucunu Google Gemini AI ile analiz eder.
-    Parçanın adı, markası, uyumlu araçları ve OEM kodunu JSON formatında döndürür.
+    Halüsinasyonsuz, web doğrulamalı akıllı parça & OEM çözümleyici.
+
+    1) Barkod (GTIN/EAN) ≠ MPN ≠ OEM ön sınıflandırması (kontrol basamağı doğrulamalı).
+    2) Önce yerel katalog (aktif + arşiv), sonra Gemini Google Search Grounding + ddgs web kanıtı.
+    3) Katı doğrulama: barkod asla OEM alanına yazılmaz; kanıt yoksa alanlar null + uyarı.
+    Yanıt: {status, model_used, data:{name, brand, model, oem_code, manufacturer_code,
+    oem_alternatives, confidence, verified, verification_status, sources, warning, ...}}
     """
+    from services.part_resolver import resolve_part
+
     effective_key = (
         os.getenv("GEMINI_API_KEY") or settings.GEMINI_API_KEY or ""
     ).strip()
-    if not effective_key:
-        logger.error("[SMART_BARCODE] Sunucuda GEMINI_API_KEY tanımlı değil.")
-        raise HTTPException(
-            status_code=400,
-            detail="Yapay zeka servis anahtarı (GEMINI_API_KEY) sunucuda tanımlı değil. Lütfen sistem yöneticisine bildirin.",
-        )
-
-    prompt = f"""
-    Sen otomotiv yedek parça ve oto sanayi uzmanısın.
-    Aşağıdaki barkod / parça bilgisini analiz et:
-    Barkod / Kod: "{payload.barcode}"
-    Ek İpucu: "{payload.prompt_hint or 'Yok'}"
-
-    Lütfen bu parçayı tespit et ve SADECE aşağıdaki JSON şemasına uygun geçerli bir JSON çıktısı ver:
-    {{
-        "name": "Parçanın tam ticari adı (Örn: Debriyaj Seti)",
-        "brand": "Üretici veya Araç Markası (Örn: Valeo veya Renault)",
-        "model": "Uyumlu Araç Modelleri (Örn: Clio 4 / Megane 3 1.5 dCi)",
-        "oem_code": "Varsa OEM / Referans numarası",
-        "category": "Parça Kategorisi (Örn: Motor, Fren, Filtre, Debriyaj)",
-        "estimated_sell_price": 0.0,
-        "description": "Kısa teknik bilgi"
-    }}
-    JSON dışında hiçbir açıklama veya markdown backtick (```json) ekleme.
-    """
-
     try:
-        raw_text, used_model = generate_gemini_text_with_fallback(
-            api_key=effective_key,
-            prompt=prompt,
-            primary_model=settings.GEMINI_MODEL,
-            context_tag="SMART_BARCODE",
+        data = resolve_part(
+            db=db,
+            code=payload.barcode,
+            hint=payload.prompt_hint,
+            api_key=effective_key or None,
         )
-        cleaned = clean_llm_json_response(raw_text)
-        parsed_data = json.loads(cleaned)
-        if isinstance(parsed_data, dict):
-            if not parsed_data.get("compatible_vehicles") and parsed_data.get("model"):
-                parsed_data["compatible_vehicles"] = parsed_data["model"]
-            elif not parsed_data.get("model") and parsed_data.get("compatible_vehicles"):
-                parsed_data["model"] = parsed_data["compatible_vehicles"]
-            if not parsed_data.get("oem_code") and payload.barcode:
-                parsed_data["oem_code"] = payload.barcode.strip()
-        return {"status": "success", "model_used": used_model, "data": parsed_data}
-    except GeminiServiceError as gem_err:
-        logger.error(
-            f"[SMART_BARCODE] Gemini servisi başarısız: {gem_err.upstream_error}"
-        )
-        raise HTTPException(status_code=502, detail=gem_err.user_message)
     except Exception as exc:
-        logger.exception(f"[SMART_BARCODE] Beklenmeyen analiz hatası: {exc}")
-        raise HTTPException(
-            status_code=502, detail=format_turkish_ai_error_message(exc)
-        )
+        logger.exception(f"[SMART_BARCODE] Çözümleyici hatası: {exc}")
+        raise HTTPException(status_code=502, detail=format_turkish_ai_error_message(exc))
+    if not effective_key and data.get("verification_status") == "NOT_FOUND":
+        data["warning"] = (
+            (data.get("warning") or "")
+            + " (Sunucuda GEMINI_API_KEY tanımlı olmadığı için Google doğrulaması yapılamadı.)"
+        ).strip()
+    return {"status": "success", "model_used": data.get("model_used"), "data": data}

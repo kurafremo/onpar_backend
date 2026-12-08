@@ -19,3 +19,5 @@ httpx
 requests
 anthropic
 reportlab
+curl_cffi
+ddgs

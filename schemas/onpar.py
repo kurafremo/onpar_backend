@@ -110,12 +110,22 @@ class SparePartResponse(BaseModel):
 class SaleCreate(BaseModel):
     spare_part_id: int
     quantity: int = Field(..., gt=0)
-    unit_price: Optional[float] = None
+    # Sadece bu satış için özel birim fiyat (katalog fiyatı değişmez). None -> katalog satış fiyatı
+    unit_price: Optional[float] = Field(None, ge=0, le=10_000_000)
     customer_id: Optional[int] = None
     payment_method: str = "Nakit"
     note: Optional[str] = None
     vehicle_plate: Optional[str] = Field(None, max_length=20)
     buyer_name: Optional[str] = Field(None, max_length=150)
+    # Satır indirimi: PERCENT (%) veya AMOUNT (₺)
+    line_discount_mode: Optional[str] = None
+    line_discount_value: Optional[float] = Field(None, ge=0, le=10_000_000)
+    allow_below_cost: Optional[bool] = False
+
+
+class SalePaymentSplit(BaseModel):
+    payment_method: str = "Nakit"
+    amount: float = Field(..., ge=0, le=10_000_000)
 
 
 class SaleBulkCreate(BaseModel):
@@ -123,6 +133,19 @@ class SaleBulkCreate(BaseModel):
     # Sepet geneli plaka/alıcı: kalemde ayrıca verilmemişse tüm kalemlere uygulanır
     vehicle_plate: Optional[str] = Field(None, max_length=20)
     buyer_name: Optional[str] = Field(None, max_length=150)
+    # 3 Modlu Genel İndirim / Anlaşılan Son Tutar: PERCENT, AMOUNT, FINAL_TOTAL
+    discount_mode: Optional[str] = None
+    discount_value: Optional[float] = Field(None, ge=0, le=10_000_000)
+    # Karma ödeme (Nakit + Kart + Havale) ve kısmi tahsilat (kalan cariye)
+    payments: Optional[List[SalePaymentSplit]] = None
+    customer_id: Optional[int] = None
+    allow_below_cost: Optional[bool] = False
+
+
+class SaleAdjustRequest(BaseModel):
+    """Patron: Tamamlanmış satışın tutarını/iskontosunu sonradan düzelt."""
+    new_total: float = Field(..., ge=0, le=10_000_000)
+    note: str = Field(..., min_length=3, max_length=500)
 
 
 class PlateSuggestion(BaseModel):
@@ -154,6 +177,10 @@ class SaleResponse(BaseModel):
     buyer_name: Optional[str] = None
     customer_id: Optional[int] = None
     note: Optional[str] = None
+    list_unit_price: Optional[float] = None
+    discount_amount: Optional[float] = None
+    credit_amount: Optional[float] = None
+    unit_buy_price: Optional[float] = None
     model_config = ConfigDict(from_attributes=True)
 
 
@@ -251,7 +278,20 @@ class CustomerResponse(CustomerBase):
     model_config = ConfigDict(from_attributes=True)
 
 
+class BalanceAdjustRequest(BaseModel):
+    new_balance: Optional[float] = Field(None, ge=-10_000_000, le=10_000_000)
+    delta: Optional[float] = Field(None, ge=-10_000_000, le=10_000_000)
+    note: str = Field(..., min_length=3, max_length=500)
+    ledger_type: Optional[str] = "ONPAR"
+
+
+class DiscountPolicy(BaseModel):
+    staff_max_discount_percent: Optional[float] = Field(None, ge=0, le=100)
+    show_discount_on_documents: Optional[bool] = True
+
+
 class TransactionCreate(BaseModel):
+    discount_amount: Optional[float] = Field(None, ge=0, le=10_000_000)
     amount: float
     description: Optional[str] = None
     transaction_type: str = "TAHSILAT"

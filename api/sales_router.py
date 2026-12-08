@@ -24,11 +24,13 @@ from api.deps import (
     normalize_vehicle_plate,
     record_cash_transaction,
     require_admin,
+    enforce_discount_policy,
     sanitize_like_term,
 )
 from database import get_db
 from models import to_decimal
-from schemas.onpar import PlateSuggestion, SaleBulkCreate, SaleCreate, SaleResponse
+from schemas.onpar import PlateSuggestion, SaleAdjustRequest, SaleBulkCreate, SaleCreate, SaleResponse
+from services.erp_finance import allocate_proportionally, compute_discount, compute_line_total, split_payment
 from services.pdf_generator import generate_onpar_sale_receipt_pdf
 
 sales_router = APIRouter(tags=["OnPar POS Satış & Satış Defteri"])
@@ -75,9 +77,16 @@ def record_sale(
         )
 
     now = datetime.now(timezone.utc)
-    unit_price = to_decimal(db_part.sell_price)
+    list_unit, unit_price, _gross, line_disc, total_price = _price_sale_line(sale_in, db_part)
     unit_buy_price = to_decimal(db_part.buy_price)
-    total_price = to_decimal(unit_price * Decimal(str(sale_in.quantity)))
+    if unit_price != list_unit or line_disc != Decimal("0.00"):
+        enforce_discount_policy(
+            db, current_user,
+            gross=to_decimal(list_unit * Decimal(str(sale_in.quantity))),
+            net=total_price,
+            cost=to_decimal(unit_buy_price * Decimal(str(sale_in.quantity))),
+            allow_below_cost=bool(sale_in.allow_below_cost),
+        )
 
     db_part.stock_quantity -= sale_in.quantity
     db_part.updated_at = now
@@ -89,6 +98,9 @@ def record_sale(
         unit_price=unit_price,
         unit_buy_price=unit_buy_price,
         total_price=total_price,
+        list_unit_price=list_unit,
+        discount_amount=line_disc if line_disc != Decimal("0.00") else None,
+        credit_amount=total_price if is_credit else Decimal("0.00"),
         user_id=current_user.id,
         customer_id=sale_in.customer_id,
         payment_method=pmethod,
@@ -171,6 +183,30 @@ def record_sale(
     return sale_record
 
 
+def _is_credit_method(method: Optional[str]) -> bool:
+    return (method or "").strip().lower() in ("açık hesap", "acik hesap", "veresiye")
+
+
+def _sale_credit_portion(sale: models.SaleRecord) -> Decimal:
+    """Satışın cariye (Açık Hesap) yazılmış kısmı; eski kayıtlarda ödeme yönteminden türetilir."""
+    if getattr(sale, "credit_amount", None) is not None:
+        return to_decimal(sale.credit_amount)
+    return to_decimal(sale.total_price) if _is_credit_method(sale.payment_method) else Decimal("0.00")
+
+
+def _price_sale_line(item, db_part: models.SparePart):
+    """Satırın (liste birim, uygulanan birim, brüt, satır iskontosu, net) değerlerini döner."""
+    list_unit = to_decimal(db_part.sell_price)
+    unit = to_decimal(item.unit_price) if item.unit_price is not None else list_unit
+    try:
+        gross, disc, net = compute_line_total(
+            unit, item.quantity, item.line_discount_mode, item.line_discount_value
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=f"'{db_part.name}': {ve}")
+    return list_unit, unit, gross, disc, net
+
+
 @sales_router.post("/sales/bulk", response_model=List[SaleResponse])
 @sales_router.post("/sales/bulk/", response_model=List[SaleResponse])
 @sales_router.post("/api/sales/bulk", response_model=List[SaleResponse])
@@ -182,32 +218,32 @@ def record_bulk_sale(
     current_user: models.User = Depends(get_current_user),
     req: Request = None,
 ):
+    """Toplu POS sepeti satışı.
+
+    Esnek fiyatlandırma: satır bazlı özel fiyat / satır indirimi (% veya ₺) ve 3 modlu genel indirim
+    (PERCENT, AMOUNT, FINAL_TOTAL = anlaşılan son tutar). Karma ödeme (`payments`) ve kısmi tahsilat:
+    ödenmeyen kalan seçili müşterinin OnPar carisine (Açık Hesap) yazılır. Katalog fiyatı değişmez.
+    """
     if not bulk_in.items:
         raise HTTPException(
             status_code=400, detail="Toplu satış için en az 1 kalem gönderilmelidir."
         )
 
     now = datetime.now(timezone.utc)
-    created_sales = []
-    total_bulk_amount = Decimal("0.00")
-    cash_kasa_inflow = Decimal("0.00")
-    credit_by_customer: Dict[int, Decimal] = {}
-    credit_count_by_customer: Dict[int, int] = {}
-    low_stock_alerts: List[tuple] = []
-
     sorted_items = sorted(bulk_in.items, key=lambda it: it.spare_part_id)
+    new_payment_mode = bulk_in.payments is not None
+    lines = []  # (item, db_part, list_unit, unit, line_gross, line_disc, line_net)
+    any_price_change = False
 
     for item in sorted_items:
         pmethod = (item.payment_method or "Nakit").strip()
-        is_credit = pmethod.lower() in ("açık hesap", "acik hesap", "veresiye")
-        cust_id = getattr(item, "customer_id", None)
-        if is_credit and cust_id is None:
+        cust_id = getattr(item, "customer_id", None) or bulk_in.customer_id
+        if not new_payment_mode and _is_credit_method(pmethod) and cust_id is None:
             db.rollback()
             raise HTTPException(
                 status_code=400,
                 detail="Açık Hesap (veresiye) satışı için müşteri (customer_id) seçilmelidir.",
             )
-
         db_part = (
             db.query(models.SparePart)
             .filter(
@@ -217,36 +253,121 @@ def record_bulk_sale(
             .with_for_update()
             .first()
         )
-
         if not db_part:
             db.rollback()
             raise HTTPException(
                 status_code=404,
                 detail=f"ID {item.spare_part_id} olan parca bulunamadi.",
             )
-
         if db_part.stock_quantity < item.quantity:
             db.rollback()
             raise HTTPException(
                 status_code=400,
                 detail=f"'{db_part.name}' icin yetersiz stok! Mevcut: {db_part.stock_quantity}",
             )
+        list_unit, unit, gross, disc, net = _price_sale_line(item, db_part)
+        if unit != list_unit or disc != Decimal("0.00"):
+            any_price_change = True
+        lines.append((item, db_part, list_unit, unit, gross, disc, net))
 
-        unit_price = to_decimal(db_part.sell_price)
-        unit_buy_price = to_decimal(db_part.buy_price)
-        total_price = to_decimal(unit_price * Decimal(str(item.quantity)))
-        total_bulk_amount = to_decimal(total_bulk_amount + total_price)
+    subtotal = sum((ln[6] for ln in lines), Decimal("0.00"))
+    cart_discount = Decimal("0.00")
+    if bulk_in.discount_mode and bulk_in.discount_value is not None:
+        try:
+            cart_discount = compute_discount(subtotal, bulk_in.discount_mode, bulk_in.discount_value)
+        except ValueError as ve:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(ve))
+        if cart_discount != Decimal("0.00"):
+            any_price_change = True
+    cart_allocs = allocate_proportionally([ln[6] for ln in lines], cart_discount)
+    net_totals = [to_decimal(ln[6] - a) for ln, a in zip(lines, cart_allocs)]
+    basket_total = sum(net_totals, Decimal("0.00"))
+
+    if any_price_change:
+        list_gross = sum(
+            (to_decimal(ln[2] * Decimal(str(ln[0].quantity))) for ln in lines), Decimal("0.00")
+        )
+        basket_cost = sum(
+            (to_decimal(to_decimal(ln[1].buy_price) * Decimal(str(ln[0].quantity))) for ln in lines),
+            Decimal("0.00"),
+        )
+        allow_loss = bool(bulk_in.allow_below_cost) or any(bool(ln[0].allow_below_cost) for ln in lines)
+        try:
+            enforce_discount_policy(
+                db, current_user, gross=list_gross, net=basket_total, cost=basket_cost,
+                allow_below_cost=allow_loss,
+            )
+        except HTTPException:
+            db.rollback()
+            raise
+
+    # Ödeme planı
+    payment_splits: List[tuple] = []
+    remainder = Decimal("0.00")
+    credit_allocs: List[Decimal] = [Decimal("0.00")] * len(lines)
+    basket_customer_id = bulk_in.customer_id or next(
+        (getattr(ln[0], "customer_id", None) for ln in lines if getattr(ln[0], "customer_id", None)), None
+    )
+    if new_payment_mode:
+        try:
+            payment_splits, remainder = split_payment(
+                basket_total, [(p.payment_method, p.amount) for p in (bulk_in.payments or [])]
+            )
+        except ValueError as ve:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(ve))
+        if remainder > Decimal("0.00") and basket_customer_id is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Kısmi tahsilat: kalan {remainder} TL cariye yazılacak; lütfen bir müşteri (cari) seçin."
+                ),
+            )
+        credit_allocs = allocate_proportionally(net_totals, remainder)
+        distinct_methods = list(dict.fromkeys(m for m, _ in payment_splits))
+        if remainder >= basket_total and basket_total > Decimal("0.00"):
+            record_method = "Açık Hesap"
+        elif remainder == Decimal("0.00") and len(distinct_methods) == 1:
+            record_method = distinct_methods[0]
+        elif remainder == Decimal("0.00") and not distinct_methods:
+            record_method = "Nakit"
+        else:
+            record_method = "Karma"
+
+    created_sales = []
+    cash_kasa_inflow = Decimal("0.00")
+    credit_by_customer: Dict[int, Decimal] = {}
+    credit_count_by_customer: Dict[int, int] = {}
+    low_stock_alerts: List[tuple] = []
+
+    for idx, (item, db_part, list_unit, unit, gross, line_disc, _line_net) in enumerate(lines):
+        total_price = net_totals[idx]
+        line_total_discount = to_decimal(line_disc + cart_allocs[idx])
+        if new_payment_mode:
+            pmethod = record_method
+            cust_id = basket_customer_id
+            credit_part = credit_allocs[idx]
+        else:
+            pmethod = (item.payment_method or "Nakit").strip()
+            cust_id = getattr(item, "customer_id", None) or (
+                bulk_in.customer_id if _is_credit_method(pmethod) else None
+            )
+            credit_part = total_price if _is_credit_method(pmethod) else Decimal("0.00")
 
         db_part.stock_quantity -= item.quantity
         db_part.updated_at = now
-
         sale_rec = models.SaleRecord(
             spare_part_id=db_part.id,
             part_name=db_part.name,
             quantity=item.quantity,
-            unit_price=unit_price,
-            unit_buy_price=unit_buy_price,
+            unit_price=unit,
+            unit_buy_price=to_decimal(db_part.buy_price),
             total_price=total_price,
+            list_unit_price=list_unit,
+            discount_amount=line_total_discount if line_total_discount != Decimal("0.00") else None,
+            credit_amount=credit_part,
             user_id=current_user.id,
             payment_method=pmethod,
             note=item.note,
@@ -257,19 +378,19 @@ def record_bulk_sale(
         db.add(sale_rec)
         created_sales.append(sale_rec)
 
-        if is_credit and cust_id is not None:
+        if credit_part > Decimal("0.00") and cust_id is not None:
             credit_by_customer[cust_id] = to_decimal(
-                credit_by_customer.get(cust_id, Decimal("0.00")) + total_price
+                credit_by_customer.get(cust_id, Decimal("0.00")) + credit_part
             )
-            credit_count_by_customer[cust_id] = (
-                credit_count_by_customer.get(cust_id, 0) + 1
-            )
-        else:
-            cash_kasa_inflow = to_decimal(cash_kasa_inflow + total_price)
+            credit_count_by_customer[cust_id] = credit_count_by_customer.get(cust_id, 0) + 1
+        if not new_payment_mode:
+            cash_kasa_inflow = to_decimal(cash_kasa_inflow + (total_price - credit_part))
 
         if db_part.stock_quantity <= db_part.min_stock_alert:
             low_stock_alerts.append((db_part.name, db_part.stock_quantity))
 
+    db.flush()
+    receipt_ref = ", ".join(f"#{s.id}" for s in created_sales[:6])
     for cid in sorted(credit_by_customer.keys()):
         debt_delta = credit_by_customer[cid]
         if debt_delta <= Decimal("0.00"):
@@ -287,26 +408,48 @@ def record_bulk_sale(
                 detail=f"Açık hesap satışı için belirtilen müşteri bulunamadı (ID: {cid}).",
             )
         cust.onpar_balance = to_decimal(to_decimal(cust.onpar_balance) + debt_delta)
+        partial = new_payment_mode and record_method == "Karma"
         db.add(
             models.CustomerTransaction(
                 customer_id=cust.id,
                 transaction_type="BORCLANDIRMA",
                 ledger_type="ONPAR",
                 amount=debt_delta,
-                description=f"Toplu Sepet Veresiye Satışı ({credit_count_by_customer[cid]} Kalem Ürün)",
+                description=(
+                    f"Kısmi Tahsilat Kalanı Cariye Yazıldı (Fiş {receipt_ref}, Toplam {basket_total} TL)"
+                    if partial
+                    else f"Toplu Sepet Veresiye Satışı ({credit_count_by_customer[cid]} Kalem Ürün)"
+                ),
             )
         )
 
-    db.flush()
-
-    if cash_kasa_inflow > Decimal("0.00"):
+    if new_payment_mode:
+        for m, a in payment_splits:
+            onpar_kasa = get_or_create_kasa(db, "ONPAR_KASA", for_update=True)
+            onpar_kasa.balance = to_decimal(to_decimal(onpar_kasa.balance) + a)
+            onpar_kasa.updated_at = now
+            record_cash_transaction(
+                db,
+                kasa=onpar_kasa,
+                direction="IN",
+                amount=a,
+                transaction_type="BULK_RETAIL_SALE",
+                payment_method=m,
+                reference_type="sale",
+                reference_id=created_sales[0].id if created_sales else None,
+                description=f"Toplu POS Satışı ({len(created_sales)} kalem, Fiş {receipt_ref}) - {m}",
+                user_id=current_user.id,
+                created_at=now,
+            )
+    elif cash_kasa_inflow > Decimal("0.00"):
         onpar_kasa = get_or_create_kasa(db, "ONPAR_KASA", for_update=True)
         onpar_kasa.balance = to_decimal(
             to_decimal(onpar_kasa.balance) + cash_kasa_inflow
         )
         onpar_kasa.updated_at = now
-        bulk_method = (
-            created_sales[0].payment_method if created_sales else "Nakit"
+        bulk_method = next(
+            (s.payment_method for s in created_sales if not _is_credit_method(s.payment_method)),
+            "Nakit",
         ) or "Nakit"
         record_cash_transaction(
             db,
@@ -339,7 +482,13 @@ def record_bulk_sale(
         "sales",
         current_user.id,
         None,
-        f"Toplu satis yapildi: {len(created_sales)} kalem, Toplam: {total_bulk_amount} TL",
+        f"Toplu satis yapildi: {len(created_sales)} kalem, Ara Toplam: {subtotal} TL, "
+        f"Genel İskonto: {cart_discount} TL, Toplam: {basket_total} TL"
+        + (
+            f" | Ödeme: {', '.join(f'{m} {a}' for m, a in payment_splits)}; Cariye: {remainder} TL"
+            if new_payment_mode
+            else ""
+        ),
         get_client_ip(req),
     )
     return created_sales
@@ -480,6 +629,9 @@ def get_onpar_sale_receipt_pdf(
         None,
         description="'url' verilirse statik indirme URL'ini JSON döner, aksi halde doğrudan FileResponse PDF döner.",
     ),
+    show_discount: Optional[bool] = Query(
+        None, description="Belgede İskonto Satırını Göster (boş = ayar varsayılanı)"
+    ),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -497,6 +649,7 @@ def get_onpar_sale_receipt_pdf(
             db=db,
             sale_id=sale_id if not parsed_ids else None,
             sale_ids=parsed_ids,
+            show_discount=show_discount,
         )
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
@@ -549,6 +702,11 @@ def update_sale(
             detail="Toros Tamirhane virman satışı doğrudan düzenlenemez; stok ve kasa bütünlüğü iş emri üzerinden korunmaktadır.",
         )
 
+    if (sale.payment_method or "").strip().lower().startswith("karma"):
+        raise HTTPException(
+            status_code=400,
+            detail="Karma/kısmi ödemeli satış bu ekrandan düzenlenemez; 'Tutar Düzelt' veya iptal kullanın.",
+        )
     now = datetime.now(timezone.utc)
     old_total = to_decimal(sale.total_price)
     old_method = (sale.payment_method or "Nakit").strip()
@@ -583,7 +741,11 @@ def update_sale(
             part.updated_at = now
         sale.quantity = sale_in.quantity
         sale.total_price = to_decimal(
-            to_decimal(sale.unit_price) * Decimal(str(sale.quantity))
+            max(
+                Decimal("0.00"),
+                to_decimal(sale.unit_price) * Decimal(str(sale.quantity))
+                - to_decimal(sale.discount_amount),
+            )
         )
 
     new_total = to_decimal(sale.total_price)
@@ -627,6 +789,7 @@ def update_sale(
 
     sale.customer_id = effective_customer_id
     sale.payment_method = new_method
+    sale.credit_amount = new_total if new_is_credit else Decimal("0.00")
     sale.note = sale_in.note
     if sale_in.vehicle_plate is not None:
         sale.vehicle_plate = normalize_vehicle_plate(sale_in.vehicle_plate)
@@ -676,11 +839,9 @@ def delete_sale(
 
     now = datetime.now(timezone.utc)
     sale_total = to_decimal(sale.total_price)
-    is_credit = (sale.payment_method or "").strip().lower() in (
-        "açık hesap",
-        "acik hesap",
-        "veresiye",
-    )
+    credit_part = _sale_credit_portion(sale)
+    cash_part = max(Decimal("0.00"), to_decimal(sale_total - credit_part))
+    is_credit = credit_part > Decimal("0.00")
 
     if sale.spare_part_id:
         part = (
@@ -702,27 +863,29 @@ def delete_sale(
         )
         if cust:
             cust.onpar_balance = to_decimal(
-                to_decimal(cust.onpar_balance) - sale_total
+                to_decimal(cust.onpar_balance) - credit_part
             )
             db.add(
                 models.CustomerTransaction(
                     customer_id=cust.id,
                     transaction_type="IADE",
                     ledger_type="ONPAR",
-                    amount=sale_total,
+                    amount=credit_part,
                     sale_id=sale.id,
                     description=f"Satış İptali / İade (Fiş #{sale.id}): {sale.part_name} x{sale.quantity}",
                 )
             )
-    else:
+    elif is_credit:
+        cash_part = sale_total
+    if cash_part > Decimal("0.00"):
         onpar_kasa = get_or_create_kasa(db, "ONPAR_KASA", for_update=True)
-        onpar_kasa.balance = to_decimal(to_decimal(onpar_kasa.balance) - sale_total)
+        onpar_kasa.balance = to_decimal(to_decimal(onpar_kasa.balance) - cash_part)
         onpar_kasa.updated_at = now
         record_cash_transaction(
             db,
             kasa=onpar_kasa,
             direction="OUT",
-            amount=sale_total,
+            amount=cash_part,
             transaction_type="SALE_CANCEL_REFUND",
             payment_method=sale.payment_method or "Nakit",
             reference_type="sale",
@@ -748,3 +911,118 @@ def delete_sale(
         "status": "success",
         "message": "Satis fişi iptal edildi, stok ve bakiye/kasa iade edildi.",
     }
+
+
+@sales_router.post("/sales/{sale_id}/adjust", response_model=SaleResponse)
+@sales_router.post("/sales/{sale_id}/adjust/", response_model=SaleResponse)
+@sales_router.post("/api/sales/{sale_id}/adjust", response_model=SaleResponse)
+@sales_router.post("/api/sales/{sale_id}/adjust/", response_model=SaleResponse)
+def adjust_sale_total(
+    sale_id: int,
+    adj_in: SaleAdjustRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+    req: Request = None,
+):
+    """Patron: Tamamlanmış satışın tutarını sonradan düzeltir (iskonto/yuvarlama).
+
+    Fark önce cari (Açık Hesap) kısmından, kalan kasadan düşülür/eklenir; Audit Log'a eski/yeni
+    tutar ve açıklama yazılır. Stok değişmez.
+    """
+    sale = (
+        db.query(models.SaleRecord)
+        .filter(models.SaleRecord.id == sale_id, models.SaleRecord.is_deleted == False)
+        .with_for_update()
+        .first()
+    )
+    if not sale:
+        raise HTTPException(status_code=404, detail="Düzeltilecek satış bulunamadı.")
+    if is_toros_virman_sale(sale):
+        raise HTTPException(
+            status_code=400,
+            detail="Toros virman satışının tutarı iş emri üzerinden düzeltilir.",
+        )
+    now = datetime.now(timezone.utc)
+    old_total = to_decimal(sale.total_price)
+    new_total = to_decimal(adj_in.new_total)
+    diff = to_decimal(new_total - old_total)
+    if diff == Decimal("0.00"):
+        return sale
+    credit = _sale_credit_portion(sale)
+    credit_delta = Decimal("0.00")
+    cash_delta = Decimal("0.00")
+    if diff < Decimal("0.00"):
+        reduce = -diff
+        from_credit = min(credit, reduce) if sale.customer_id else Decimal("0.00")
+        credit_delta = -from_credit
+        cash_delta = -to_decimal(reduce - from_credit)
+    else:
+        if credit > Decimal("0.00") and sale.customer_id:
+            credit_delta = diff
+        else:
+            cash_delta = diff
+
+    if credit_delta != Decimal("0.00"):
+        cust = (
+            db.query(models.Customer)
+            .filter(models.Customer.id == sale.customer_id)
+            .with_for_update()
+            .first()
+        )
+        if cust:
+            cust.onpar_balance = to_decimal(to_decimal(cust.onpar_balance) + credit_delta)
+            db.add(
+                models.CustomerTransaction(
+                    customer_id=cust.id,
+                    transaction_type="IADE" if credit_delta < 0 else "BORCLANDIRMA",
+                    ledger_type="ONPAR",
+                    amount=abs(credit_delta),
+                    description=(
+                        f"Satış Tutar Düzeltme (Fiş #{sale.id}): {old_total} -> {new_total} TL | "
+                        f"{adj_in.note.strip()}"
+                    ),
+                )
+            )
+        sale.credit_amount = to_decimal(credit + credit_delta)
+    if cash_delta != Decimal("0.00"):
+        onpar_kasa = get_or_create_kasa(db, "ONPAR_KASA", for_update=True)
+        onpar_kasa.balance = to_decimal(to_decimal(onpar_kasa.balance) + cash_delta)
+        onpar_kasa.updated_at = now
+        record_cash_transaction(
+            db,
+            kasa=onpar_kasa,
+            direction="IN" if cash_delta > 0 else "OUT",
+            amount=abs(cash_delta),
+            transaction_type="SALE_PRICE_ADJUST",
+            payment_method=sale.payment_method or "Nakit",
+            reference_type="sale",
+            reference_id=sale.id,
+            description=f"Satış Tutar Düzeltme (Fiş #{sale.id}): {old_total} -> {new_total} TL",
+            user_id=current_user.id,
+            created_at=now,
+        )
+        if sale.credit_amount is None:
+            sale.credit_amount = credit
+    sale.total_price = new_total
+    sale.discount_amount = to_decimal(to_decimal(sale.discount_amount) - diff)
+    if sale.list_unit_price is None:
+        sale.list_unit_price = to_decimal(sale.unit_price)
+    db.commit()
+    db.refresh(sale)
+    log_audit_trail(
+        db,
+        "SALE_TOTAL_ADJUSTED",
+        "sales",
+        current_user.id,
+        sale.id,
+        {
+            "sale_id": sale.id,
+            "old_total": str(old_total),
+            "new_total": str(new_total),
+            "credit_delta": str(credit_delta),
+            "cash_delta": str(cash_delta),
+            "note": adj_in.note.strip(),
+        },
+        get_client_ip(req),
+    )
+    return sale

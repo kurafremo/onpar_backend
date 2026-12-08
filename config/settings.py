@@ -139,6 +139,11 @@ class Settings:
         }
     ]
 
+    # 3 katmanlı fiyat ajanı (Türk siteleri + Gemini Grounding + ddgs). Eski Google Shopping
+    # (Playwright) yolu yalnız PRICE_AGENT_LEGACY_GOOGLE=true ise yedek olarak denenir.
+    PRICE_AGENT_MULTI_TIER: bool = os.getenv("PRICE_AGENT_MULTI_TIER", "true").lower() in ("true", "1", "yes")
+    PRICE_AGENT_LEGACY_GOOGLE: bool = os.getenv("PRICE_AGENT_LEGACY_GOOGLE", "false").lower() in ("true", "1", "yes")
+
     # --- ZAMANLAYICI (SCHEDULER - CRON) AYARLARI ---
     # Günde 2 kez çalışma saati (Örn: Sabah 09:00 ve Öğleden sonra 15:00)
     SCHEDULER_ENABLED: bool = os.getenv("SCHEDULER_ENABLED", "true").lower() in ("true", "1", "yes")

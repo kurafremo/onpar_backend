@@ -6,7 +6,8 @@ Version: 4.1.0 (Faz 3 Enterprise B2B, Numeric/Decimal Finansal Hassasiyet, Toros
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 from sqlalchemy import Column, Integer, String, Float, Numeric, DateTime, ForeignKey, Boolean, Text
-from sqlalchemy.orm import relationship
+from sqlalchemy import event, or_
+from sqlalchemy.orm import relationship, Session as _OrmSession, with_loader_criteria
 from sqlalchemy.sql import func
 from database import Base
 from datetime import datetime, timezone
@@ -155,6 +156,11 @@ class SaleRecord(Base):
     note = Column(Text, nullable=True)
     customer_id = Column(Integer, ForeignKey("customers.id"), nullable=True)
 
+    # Esnek indirim & kısmi tahsilat (opsiyonel; eski kayıtlarda NULL)
+    list_unit_price = Column(Numeric(10, 2), nullable=True)   # Katalog birim fiyatı (indirim öncesi)
+    discount_amount = Column(Numeric(10, 2), nullable=True)   # Satır + dağıtılmış sepet iskontosu (negatif = ek ücret)
+    credit_amount = Column(Numeric(10, 2), nullable=True)     # Tutarın cariye (Açık Hesap) yazılan kısmı
+
     # Soft Delete
     is_deleted = Column(Boolean, default=False)
     deleted_at = Column(DateTime(timezone=True), nullable=True)
@@ -216,6 +222,7 @@ class Customer(Base):
         
     notes = Column(String, nullable=True)
     is_deleted = Column(Boolean, default=False)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     # İLİŞKİLER (Sihirli kısım)
@@ -433,6 +440,8 @@ class TorosVehicle(Base):
     color = Column(String(50), nullable=True)                                             # Renk (opsiyonel)
     last_km = Column(Integer, default=0, nullable=False)                                  # Son bilinen KM
     notes = Column(Text, nullable=True)
+    is_deleted = Column(Boolean, default=False, nullable=False, index=True)              # Arşiv (soft delete)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
     updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
 
@@ -513,6 +522,7 @@ class WorkOrder(Base):
     complaint = Column(Text, nullable=True)                                     # Müşteri Şikayeti / Giriş Notu
     diagnosis = Column(Text, nullable=True)                                     # Usta Teşhisi / Ekspertiz
     mileage_in = Column(Integer, nullable=True)                                 # Giriş Kilometresi
+    next_service_km = Column(Integer, nullable=True)                            # Sonraki bakım KM önerisi
 
     # Tutar Kalemleri (Finansal Numeric(10, 2))
     total_parts_amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
@@ -532,6 +542,11 @@ class WorkOrder(Base):
     invoice_pdf_path = Column(String(255), nullable=True)
     closed_at = Column(DateTime(timezone=True), nullable=True)
     closed_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    # Arşiv (soft delete): silinen iş emri aktif listelerden kalkar, Patron Arşiv'den geri yükleyebilir
+    is_deleted = Column(Boolean, default=False, nullable=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
     updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
@@ -683,3 +698,40 @@ CashRegister = Toros_Kasa
 IntercompanyTransaction = Intercompany_Transaction
 
 
+
+class AppSetting(Base):
+    """Anahtar/değer ERP ayarları (örn. staff_max_discount_percent)."""
+    __tablename__ = "app_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    key = Column(String(100), unique=True, index=True, nullable=False)
+    value = Column(Text, nullable=True)
+    updated_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    updated_at = Column(DateTime(timezone=True), default=get_utc_now, onupdate=get_utc_now)
+
+
+# ==============================================================================
+# 7. GLOBAL SOFT-DELETE FİLTRESİ (İş Emri & Araç Arşivi)
+# ==============================================================================
+# Arşivlenen (is_deleted=True) iş emirleri ve araçlar tüm ORM sorgularından ve ilişki
+# yüklemelerinden otomatik gizlenir. Arşiv ekranı/geri yükleme gibi yerler sorguya
+# `.execution_options(include_deleted=True)` vererek arşivi de görebilir.
+SOFT_DELETE_FILTERED_MODELS = (WorkOrder, TorosVehicle)
+
+
+@event.listens_for(_OrmSession, "do_orm_execute")
+def _apply_soft_delete_filter(execute_state):
+    if (
+        execute_state.is_select
+        and not execute_state.is_column_load
+        and not execute_state.execution_options.get("include_deleted", False)
+    ):
+        opts = [
+            with_loader_criteria(
+                mdl,
+                lambda cls: or_(cls.is_deleted == False, cls.is_deleted.is_(None)),  # noqa: E712
+                include_aliases=True,
+            )
+            for mdl in SOFT_DELETE_FILTERED_MODELS
+        ]
+        execute_state.statement = execute_state.statement.options(*opts)

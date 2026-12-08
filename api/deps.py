@@ -448,8 +448,100 @@ def get_current_user(
     return user
 
 
+# Merkezi yönetici/patron rol kuralı: tüm yetki kontrolleri bu kümeye bağlıdır.
+MANAGER_ROLES = frozenset({"admin", "patron", "owner", "yonetici", "yönetici", "manager"})
+
+
+def is_manager_or_owner(user: Optional[Any]) -> bool:
+    """Kullanıcının Patron/Yönetici (tam yetki) rolünde olup olmadığını döner."""
+    if user is None:
+        return False
+    role = (getattr(user, "role", None) or "").strip().lower()
+    return role in MANAGER_ROLES or role.replace("ö", "o") in MANAGER_ROLES
+
+
+def get_app_setting(db: Session, key: str, default: Optional[str] = None) -> Optional[str]:
+    """Anahtar/değer ERP ayarını okur (tablo yoksa veya kayıt yoksa varsayılan döner)."""
+    try:
+        row = db.query(models.AppSetting).filter(models.AppSetting.key == key).first()
+        return row.value if row is not None and row.value is not None else default
+    except Exception:
+        return default
+
+
+def set_app_setting(db: Session, key: str, value: Optional[str], user_id: Optional[int] = None) -> None:
+    row = db.query(models.AppSetting).filter(models.AppSetting.key == key).first()
+    if row is None:
+        row = models.AppSetting(key=key, value=value, updated_by=user_id)
+        db.add(row)
+    else:
+        row.value = value
+        row.updated_by = user_id
+        row.updated_at = get_utc_now()
+
+
+def get_staff_max_discount_percent(db: Session) -> Optional[Decimal]:
+    """Personel azami indirim limiti (%). Tanımsız/boş ise None (sınırsız)."""
+    raw = get_app_setting(db, "staff_max_discount_percent")
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        val = Decimal(str(raw).replace(",", "."))
+        return val if val >= Decimal("0") else None
+    except Exception:
+        return None
+
+
+def enforce_discount_policy(
+    db: Session,
+    user: Any,
+    gross: Decimal,
+    net: Decimal,
+    cost: Decimal,
+    allow_below_cost: bool = False,
+) -> None:
+    """İndirim/fiyat düzeltmesi sonrası personel limiti ve zararına satış korumasını uygular.
+
+    - Patron/Yönetici: limitsiz; zararına satış yalnız allow_below_cost=True ile.
+    - Personel: indirim oranı limiti aşamaz; zararına satış yapamaz.
+    """
+    gross = models.to_decimal(gross)
+    net = models.to_decimal(net)
+    cost = models.to_decimal(cost)
+    manager = is_manager_or_owner(user)
+    if not manager and gross > Decimal("0.00") and net < gross:
+        limit = get_staff_max_discount_percent(db)
+        if limit is not None:
+            pct = (gross - net) * Decimal("100") / gross
+            if pct > limit + Decimal("0.001"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Personel indirim limiti aşıldı: %{pct.quantize(Decimal('0.01'))} "
+                        f"(izin verilen en fazla %{limit}). Patron onayı gerekir."
+                    ),
+                )
+    if cost > Decimal("0.00") and net < cost:
+        if not manager:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Zararına satış: net tutar ({net} TL) alış maliyetinin ({cost} TL) altında. "
+                    "Yalnızca Patron onaylayabilir."
+                ),
+            )
+        if not allow_below_cost:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Zararına Satış Uyarısı: net tutar ({net} TL) alış maliyetinin ({cost} TL) altında. "
+                    "Onaylıyorsanız işlemi 'zararına satışı onayla' ile tekrar gönderin."
+                ),
+            )
+
+
 def require_admin(current_user: models.User = Depends(get_current_user)) -> models.User:
-    if (current_user.role or "").lower() not in ["patron", "admin"]:
+    if not is_manager_or_owner(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Bu islemi gerceklestirmek icin Patron/Yonetici yetkisine sahip olmalisiniz.",

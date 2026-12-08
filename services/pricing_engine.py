@@ -146,6 +146,35 @@ def validate_scraped_price_data(
     }
 
 
+
+def build_market_data_from_consensus(
+    consensus: Dict[str, Any], oem_code: Optional[str], part_name: Optional[str], brand: Optional[str]
+) -> Optional[ExtractedMarketData]:
+    """market_price_agent sonucunu (Min/Medyan/Max + kaynaklar) ExtractedMarketData'ya çevirir."""
+    median = consensus.get("median")
+    if not median:
+        return None
+    sources = consensus.get("sources") or []
+    nearest = min(sources, key=lambda s: abs(float(s.get("price") or 0) - float(median))) if sources else {}
+    names = sorted({str(s.get("source_name")) for s in sources if s.get("source_name")})
+    return ExtractedMarketData(
+        oem_code=oem_code or "UNKNOWN",
+        part_name=part_name,
+        brand=brand,
+        price=float(median),
+        source_site=f"{len(names)} kaynak: " + ", ".join(names[:4]) if names else "MultiTierAgent",
+        source_url=nearest.get("url"),
+        notes=f"{consensus.get('source_count') or len(names)} kaynak • Min {consensus.get('min')} / Medyan {median} / Max {consensus.get('max')} TL",
+        brand_match=True,
+        extracted_prices=[float(s.get("price")) for s in sources if s.get("price")],
+        median_price=float(median),
+        min_price=consensus.get("min"),
+        max_price=consensus.get("max"),
+        source_count=consensus.get("source_count"),
+        price_sources=sources,
+        tiers_used=consensus.get("tiers_used"),
+    )
+
 class PricingAgentEngine:
     """
     Otonom Fiyatlandırma, Fırsat Avcısı, Sıkı Marka Eşleştirmeli ve
@@ -747,23 +776,32 @@ class PricingAgentEngine:
                     if scrap_item.get("anti_bot_detected"):
                         last_failure_reason = "CAPTCHA/ANTIBOT_BLOCK"
 
+                    consensus = scrap_item.get("consensus")
                     raw_content = scrap_item.get("raw_content", "")
-                    if not raw_content:
+                    if consensus:
+                        # Çok katmanlı ajan doğrulanmış Min/Medyan/Max üretti: LLM'e gerek yok.
+                        extracted_data = build_market_data_from_consensus(
+                            consensus=consensus, oem_code=oem, part_name=part.name, brand=part.brand
+                        )
+                    elif not raw_content:
                         if not last_failure_reason:
                             last_failure_reason = scrap_item.get("error") or "İçerik boş döndü"
                         continue
+                    else:
+                        extracted_data = None
 
                     # 2. LLM ile ayıkla ve Pydantic ile doğrula (Ortanca fiyat ve Marka denetimiyle)
-                    extracted_data = await llm_extractor.extract_part_data(
-                        oem_code=oem,
-                        raw_content=raw_content,
-                        brand=part.brand,
-                        part_name=part.name,
-                        source_site=scrap_item.get("source_site"),
-                        source_url=scrap_item.get("source_url"),
-                        median_price=scrap_item.get("median_price"),
-                        extracted_prices=scrap_item.get("extracted_prices")
-                    )
+                    if extracted_data is None:
+                        extracted_data = await llm_extractor.extract_part_data(
+                            oem_code=oem,
+                            raw_content=raw_content,
+                            brand=part.brand,
+                            part_name=part.name,
+                            source_site=scrap_item.get("source_site"),
+                            source_url=scrap_item.get("source_url"),
+                            median_price=scrap_item.get("median_price"),
+                            extracted_prices=scrap_item.get("extracted_prices")
+                        )
 
                     if not extracted_data:
                         last_failure_reason = "LLM fiyat verisi ayıklayamadı"

@@ -30,6 +30,7 @@ if not os.getenv("SQLALCHEMY_DATABASE_URL"):
 
 import models
 from api.ai_router import ai_router
+from api.archive_router import archive_router
 from api.auth_router import FAILED_LOGIN_ATTEMPTS, auth_router
 from api.cash_router import cash_router
 from api.customers_router import customers_router
@@ -67,6 +68,16 @@ def ensure_database_schema_columns(db_engine) -> None:
                 ("intercompany_tx_id", "INTEGER"),
                 ("vehicle_plate", "VARCHAR(20)"),
                 ("buyer_name", "VARCHAR(150)"),
+                ("list_unit_price", "NUMERIC(10, 2)"),
+                ("discount_amount", "NUMERIC(10, 2)"),
+                ("credit_amount", "NUMERIC(10, 2)"),
+            ],
+            "customers": [
+                ("deleted_at", "TIMESTAMP WITH TIME ZONE"),
+            ],
+            "toros_vehicles": [
+                ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("deleted_at", "TIMESTAMP WITH TIME ZONE"),
             ],
             "toros_customer_transactions": [
                 ("target_register", "VARCHAR(50) DEFAULT 'TOROS_KASA'"),
@@ -76,6 +87,10 @@ def ensure_database_schema_columns(db_engine) -> None:
                 ("onpar_kasa_paid_amount", "NUMERIC(10, 2) NOT NULL DEFAULT 0.00"),
                 ("last_payment_method", "VARCHAR(50)"),
                 ("last_payment_register", "VARCHAR(50)"),
+                ("next_service_km", "INTEGER"),
+                ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("deleted_at", "TIMESTAMP WITH TIME ZONE"),
+                ("deleted_by_user_id", "INTEGER"),
             ],
         }
         with db_engine.begin() as conn:
@@ -85,9 +100,17 @@ def ensure_database_schema_columns(db_engine) -> None:
                 existing_cols = {c["name"] for c in insp.get_columns(tbl)}
                 for col_name, col_ddl in cols:
                     if col_name not in existing_cols:
-                        conn.execute(
-                            text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_ddl}")
-                        )
+                        ddl = col_ddl
+                        if db_engine.dialect.name == "sqlite":
+                            ddl = ddl.replace("TIMESTAMP WITH TIME ZONE", "DATETIME")
+                        if db_engine.dialect.name == "postgresql":
+                            conn.execute(
+                                text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col_name} {ddl}")
+                            )
+                        else:
+                            conn.execute(
+                                text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {ddl}")
+                            )
             if (
                 db_engine.dialect.name == "postgresql"
                 and "sale_records" in existing_tables
@@ -203,6 +226,7 @@ app.include_router(pricing_router)
 app.include_router(toros_router)
 app.include_router(ai_router)
 app.include_router(executive_router)
+app.include_router(archive_router)
 
 __all__ = [
     "app",

@@ -165,7 +165,7 @@ def _build_corporate_styles():
 # Başlık: 'TOROS TAMİRHANE SERVİS FORMU'
 # ==============================================================================
 
-def build_toros_work_order_pdf_bytes(work_order: models.WorkOrder) -> io.BytesIO:
+def build_toros_work_order_pdf_bytes(work_order: models.WorkOrder, show_discount: bool = True) -> io.BytesIO:
     """
     Bir WorkOrder nesnesini alır; araç, müşteri, şikayetler, PART ve LABOR kalemlerini,
     alt toplamları ve genel toplamı (Numeric(10, 2) hassasiyetiyle) içeren
@@ -457,15 +457,26 @@ def build_toros_work_order_pdf_bytes(work_order: models.WorkOrder) -> io.BytesIO
         if detail_parts:
             pstatus_text = f"{pstatus_text} ({' / '.join(detail_parts)})"
 
-    totals_rows = [
-        [Paragraph("Yedek Parça Ara Toplamı:", st["cell"]), Paragraph(format_decimal_currency(parts_tot), st["cell_bold"])],
-        [Paragraph("İşçilik Ara Toplamı:", st["cell"]), Paragraph(format_decimal_currency(labor_tot), st["cell_bold"])],
-    ]
-    if discount_dec > Decimal("0.00"):
+    totals_rows = []
+    if show_discount or discount_dec == Decimal("0.00"):
+        totals_rows.append(
+            [Paragraph("Yedek Parça Ara Toplamı:", st["cell"]), Paragraph(format_decimal_currency(parts_tot), st["cell_bold"])]
+        )
+        totals_rows.append(
+            [Paragraph("İşçilik Ara Toplamı:", st["cell"]), Paragraph(format_decimal_currency(labor_tot), st["cell_bold"])]
+        )
+    if show_discount and discount_dec > Decimal("0.00"):
         totals_rows.append(
             [
                 Paragraph("İskonto Tutarı:", st["cell"]),
                 Paragraph(f"-{format_decimal_currency(discount_dec)}", st["cell_bold"]),
+            ]
+        )
+    elif show_discount and discount_dec < Decimal("0.00"):
+        totals_rows.append(
+            [
+                Paragraph("Ek Ücret / Yuvarlama:", st["cell"]),
+                Paragraph(f"+{format_decimal_currency(-discount_dec)}", st["cell_bold"]),
             ]
         )
     if paid_dec > Decimal("0.00") or pay_status_raw in ("PAID", "PARTIAL", "ON_ACCOUNT"):
@@ -547,7 +558,9 @@ def build_toros_work_order_pdf_bytes(work_order: models.WorkOrder) -> io.BytesIO
     return buffer
 
 
-def generate_toros_work_order_pdf(db: Session, work_order_id: int) -> Tuple[str, str, io.BytesIO]:
+def generate_toros_work_order_pdf(
+    db: Session, work_order_id: int, show_discount: Optional[bool] = None
+) -> Tuple[str, str, io.BytesIO]:
     """
     Verilen work_order_id için 'TOROS TAMİRHANE SERVİS FORMU' PDF'ini oluşturur,
     sunucudaki statik klasöre kaydeder ve (dosya_yolu, statik_url, byte_buffer) döner.
@@ -556,7 +569,9 @@ def generate_toros_work_order_pdf(db: Session, work_order_id: int) -> Tuple[str,
     if not work_order:
         raise ValueError(f"İş emri bulunamadı (work_order_id={work_order_id}).")
 
-    pdf_buffer = build_toros_work_order_pdf_bytes(work_order)
+    if show_discount is None:
+        show_discount = _default_show_discount(db)
+    pdf_buffer = build_toros_work_order_pdf_bytes(work_order, show_discount=show_discount)
     safe_order_no = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in (work_order.order_number or f"WO_{work_order.id}"))
     filename = f"TOROS_SERVIS_FORMU_{safe_order_no}.pdf"
     file_path = os.path.join(STATIC_PDF_DIR, filename)
@@ -577,10 +592,19 @@ def generate_toros_work_order_pdf(db: Session, work_order_id: int) -> Tuple[str,
 # Başlık: 'ONPAR YEDEK PARÇA SATIŞ FİŞİ'
 # ==============================================================================
 
+def _default_show_discount(db: Session) -> bool:
+    try:
+        row = db.query(models.AppSetting).filter(models.AppSetting.key == "show_discount_on_documents").first()
+        return not (row is not None and (row.value or "").strip() in ("0", "false", "False"))
+    except Exception:
+        return True
+
+
 def build_onpar_sales_receipt_pdf_bytes(
     sales: List[models.SaleRecord],
     customer: Optional[models.Customer] = None,
     receipt_title_no: Optional[str] = None,
+    show_discount: bool = True,
 ) -> io.BytesIO:
     """
     Belirli bir satış sepetini (sale_id / sale_ids) veya bir müşterinin açık hesap
@@ -743,6 +767,9 @@ def build_onpar_sales_receipt_pdf_bytes(
     ]
     rows = [table_header]
     grand_total_dec = Decimal("0.00")
+    gross_total_dec = Decimal("0.00")
+    discount_total_dec = Decimal("0.00")
+    credit_total_dec = Decimal("0.00")
 
     for idx, s in enumerate(sales, 1):
         sale_dt = (s.sale_date or datetime.now(timezone.utc)).strftime("%d.%m.%Y %H:%M")
@@ -756,6 +783,14 @@ def build_onpar_sales_receipt_pdf_bytes(
             t_price = to_decimal(u_price * Decimal(str(s.quantity)))
 
         grand_total_dec = to_decimal(grand_total_dec + t_price)
+        line_disc = to_decimal(getattr(s, "discount_amount", None))
+        discount_total_dec = to_decimal(discount_total_dec + line_disc)
+        gross_total_dec = to_decimal(gross_total_dec + t_price + line_disc)
+        if getattr(s, "credit_amount", None) is not None:
+            credit_total_dec = to_decimal(credit_total_dec + to_decimal(s.credit_amount))
+        if not show_discount and s.quantity:
+            # İskonto gizli: anlaşılan net birim fiyat basılır
+            u_price = to_decimal(t_price / Decimal(str(s.quantity)))
 
         rows.append(
             [
@@ -799,11 +834,44 @@ def build_onpar_sales_receipt_pdf_bytes(
     story.append(Spacer(1, 4 * mm))
 
     # 4. GENEL TOPLAM TABLOSU (DECIMAL HASSASİYETİYLE)
-    totals_rows = [
-        [
-            Paragraph("Kalemler Ara Toplamı:", st["cell"]),
-            Paragraph(format_decimal_currency(grand_total_dec), st["cell_bold"]),
-        ],
+    totals_rows = []
+    if show_discount and discount_total_dec != Decimal("0.00"):
+        totals_rows.append(
+            [
+                Paragraph("Ara Toplam:", st["cell"]),
+                Paragraph(format_decimal_currency(gross_total_dec), st["cell_bold"]),
+            ]
+        )
+        totals_rows.append(
+            [
+                Paragraph("İskonto:" if discount_total_dec > 0 else "Ek Ücret / Yuvarlama:", st["cell"]),
+                Paragraph(
+                    ("-" if discount_total_dec > 0 else "+") + format_decimal_currency(abs(discount_total_dec)),
+                    st["cell_bold"],
+                ),
+            ]
+        )
+    else:
+        totals_rows.append(
+            [
+                Paragraph("Kalemler Ara Toplamı:", st["cell"]),
+                Paragraph(format_decimal_currency(grand_total_dec), st["cell_bold"]),
+            ]
+        )
+    if Decimal("0.00") < credit_total_dec < grand_total_dec:
+        totals_rows.append(
+            [
+                Paragraph("Peşin Alınan:", st["cell"]),
+                Paragraph(format_decimal_currency(grand_total_dec - credit_total_dec), st["cell_bold"]),
+            ]
+        )
+        totals_rows.append(
+            [
+                Paragraph("Cariye Yazılan:", st["cell"]),
+                Paragraph(format_decimal_currency(credit_total_dec), st["cell_bold"]),
+            ]
+        )
+    totals_rows.append(
         [
             Paragraph(
                 "<b>GENEL TOPLAM:</b>",
@@ -813,8 +881,8 @@ def build_onpar_sales_receipt_pdf_bytes(
                 f"<b>{format_decimal_currency(grand_total_dec)}</b>",
                 ParagraphStyle("OnParGTV", fontName=st["font_bold"], fontSize=12, textColor=st["navy"]),
             ),
-        ],
-    ]
+        ]
+    )
     totals_table = Table(totals_rows, colWidths=[45 * mm, 35 * mm])
     totals_table.setStyle(
         TableStyle(
@@ -854,6 +922,7 @@ def generate_onpar_sale_receipt_pdf(
     sale_id: Optional[int] = None,
     sale_ids: Optional[List[int]] = None,
     customer_id: Optional[int] = None,
+    show_discount: Optional[bool] = None,
 ) -> Tuple[str, str, io.BytesIO]:
     """
     OnPar Yedek Parça Satış Fişi veya Müşteri Açık Hesap Satış Ekstresi PDF'ini üretir,
@@ -913,10 +982,13 @@ def generate_onpar_sale_receipt_pdf(
     else:
         raise ValueError("PDF oluşturmak için sale_id, sale_ids veya customer_id belirtilmelidir.")
 
+    if show_discount is None:
+        show_discount = _default_show_discount(db)
     pdf_buffer = build_onpar_sales_receipt_pdf_bytes(
         sales=sales,
         customer=customer,
         receipt_title_no=receipt_no,
+        show_discount=show_discount,
     )
     file_path = os.path.join(STATIC_PDF_DIR, filename)
     static_url = f"/static/pdfs/{filename}"
