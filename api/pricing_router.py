@@ -3,7 +3,7 @@ On-Par Enterprise ERP - AI Pricing & Opportunity Router
 Patron Onay Masası, Fırsat Avcısı ve Ajan Kontrol Uç Noktaları.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, File, Form, UploadFile
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime, timezone
@@ -444,6 +444,8 @@ class PriceResearchRequest(BaseModel):
     brand: Optional[str] = None
     part_name: Optional[str] = None
     force_refresh: Optional[bool] = False
+    mpn: Optional[str] = None
+    barcode: Optional[str] = None
 
 
 @pricing_router.post("/api/pricing/research")
@@ -457,7 +459,10 @@ async def research_market_price(
 ):
     """3 katmanlı ajanla tek parça için canlı Min/Medyan/Max + kaynak raporu (katalog fiyatı değişmez)."""
     oem, brand, name = payload.oem_code, payload.brand, payload.part_name
+    mpn, barcode = payload.mpn, payload.barcode
     catalog_buy = catalog_sell = None
+    category = vehicle = None
+    part = None
     if payload.spare_part_id:
         part = db.query(models.SparePart).filter(models.SparePart.id == payload.spare_part_id).first()
         if not part:
@@ -465,18 +470,104 @@ async def research_market_price(
         oem = oem or part.oem_code
         brand = brand or part.brand
         name = name or part.name
+        barcode = barcode or part.barcode
+        category = part.category
+        vehicle = part.compatible_vehicles or part.model
         catalog_buy = float(to_decimal(part.buy_price))
         catalog_sell = float(to_decimal(part.sell_price))
-    if not (oem or name):
+    if not (oem or name or mpn or barcode):
         raise HTTPException(status_code=400, detail="OEM kodu veya parça adı gerekli.")
     from config.settings import settings as _settings
-    from services.market_price_agent import research_prices
+    from services.market_price_agent import MATCH_TYPE_LABELS, research_prices
 
     result = await asyncio.to_thread(
-        research_prices, oem, brand, name, _settings.GEMINI_API_KEY, not bool(payload.force_refresh)
+        lambda: research_prices(
+            oem, brand, name, _settings.GEMINI_API_KEY, not bool(payload.force_refresh),
+            mpn=mpn, barcode=barcode, category=category, vehicle=vehicle, buy_price=catalog_buy,
+        )
     )
     result["catalog_buy_price"] = catalog_buy
     result["catalog_sell_price"] = catalog_sell
+    result["spare_part_id"] = part.id if part else None
+    if part is not None:
+        from services.supplier_price_list import latest_supplier_reference
+
+        ref = latest_supplier_reference(db, part)
+        result["supplier_reference"] = ref
+        if ref and result.get("match_type") == "NOT_FOUND":
+            result["match_type"] = "SUPPLIER_LIST"
+            result["match_label"] = MATCH_TYPE_LABELS["SUPPLIER_LIST"]
     if result.get("median") and catalog_buy:
         result["change_percent_vs_buy"] = round((result["median"] - catalog_buy) / catalog_buy * 100, 2)
     return result
+
+
+# =====================================================================
+# 6. TOPTANCI EXCEL / CSV FİYAT LİSTESİ İÇE AKTARIMI (Katman 3)
+# =====================================================================
+
+@pricing_router.post("/api/pricing/import-supplier-list")
+@pricing_router.post("/api/pricing/import-supplier-list/")
+@pricing_router.post("/pricing/import-supplier-list")
+@pricing_router.post("/pricing/import-supplier-list/")
+async def import_supplier_price_list(
+    file: UploadFile = File(...),
+    supplier_name: Optional[str] = Form(None),
+    supplier_id: Optional[int] = Form(None),
+    oem_column: Optional[str] = Form(None),
+    price_column: Optional[str] = Form(None),
+    brand_column: Optional[str] = Form(None),
+    description_column: Optional[str] = Form(None),
+    discount_percent: Optional[float] = Form(None),
+    preview: Optional[bool] = Form(True),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    """Toptancı listesini okur, stokla normalize OEM üzerinden eşler.
+
+    preview=true (varsayılan): yalnız rapor. preview=false: satırlar kaydedilir ve fiyatı farklı eşleşmeler
+    Fiyat Onay Masası'na PENDING olarak önerilir (alış fiyatı doğrudan DEĞİŞMEZ).
+    """
+    from services.supplier_price_list import (
+        MAX_FILE_BYTES, SupplierListError, apply_supplier_list, canonical, match_to_parts, parse_supplier_rows,
+    )
+
+    content = await file.read(MAX_FILE_BYTES + 1)
+    if supplier_id is not None:
+        sup = db.query(models.Supplier).filter(models.Supplier.id == supplier_id).first()
+        if not sup:
+            raise HTTPException(status_code=404, detail="Tedarikçi bulunamadı.")
+        supplier_name = supplier_name or sup.name
+    try:
+        parsed = parse_supplier_rows(
+            file.filename or "", content, oem_column=oem_column, price_column=price_column,
+            brand_column=brand_column, description_column=description_column, discount_percent=discount_percent,
+        )
+    except SupplierListError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    matches = match_to_parts(db, parsed["items"])
+    matched_cans = {canonical(m["oem_code"]) for m in matches}
+    response = {
+        "status": "preview" if preview else "applied",
+        "preview": bool(preview),
+        "supplier_name": supplier_name,
+        "headers": parsed["headers"],
+        "mapping": parsed["mapping"],
+        "price_type": parsed["price_type"],
+        "discount_percent": parsed["discount_percent"],
+        "total_rows": len(parsed["items"]),
+        "skipped_rows": parsed["skipped_rows"],
+        "matched_count": len(matches),
+        "propose_count": sum(1 for m in matches if m["action"] == "PROPOSE"),
+        "equivalent_count": sum(1 for m in matches if m["action"] == "EQUIVALENT"),
+        "same_count": sum(1 for m in matches if m["action"] == "SAME"),
+        "unmatched_count": sum(1 for it in parsed["items"] if it["oem_canonical"] not in matched_cans),
+        "matches": matches[:500],
+    }
+    if not preview:
+        try:
+            response.update(apply_supplier_list(db, current_user.id, parsed, matches, supplier_id, supplier_name))
+        except Exception:
+            db.rollback()
+            raise
+    return response

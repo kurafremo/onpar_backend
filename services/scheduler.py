@@ -113,6 +113,17 @@ class AgentSchedulerManager:
                     rapor += f"▪ {isim} | Katalog: {kat} TL ➔ Çekilen: {cekilen} TL ({sebep})\n"
                 rapor += "\n"
                 
+            # 4. EŞLEŞME TİPİ DAĞILIMI ("Neden bulunamadı?" teşhisi)
+            scan_report = self.last_summary.get("scan_report") or []
+            if scan_report:
+                from collections import Counter
+
+                dist = Counter(r.get("match_label") or r.get("match_type") for r in scan_report)
+                rapor += "🧭 <b>EŞLEŞME DAĞILIMI:</b> " + " | ".join(f"{k}: {v}" for k, v in dist.items()) + "\n"
+                for r in [r for r in scan_report if r.get("match_type") == "NOT_FOUND"][:8]:
+                    rapor += f"▪ {r.get('name')} → {r.get('reason') or 'Bulunamadı'}\n"
+                rapor += "\n"
+
             # Eğer hiçbir değişiklik yoksa bilgilendirme metni
             if toplam_urun > 0 and guncellenen == 0 and firsatlar == 0 and onaylar == 0:
                 rapor += "ℹ️ <i>Mevcut ürünlerin fiyatlarında piyasaya göre bir değişiklik tespit edilmedi. Sistem güncel.</i>\n\n"

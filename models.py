@@ -699,6 +699,25 @@ IntercompanyTransaction = Intercompany_Transaction
 
 
 
+class SupplierPriceListItem(Base):
+    """Toptancı Excel/CSV fiyat listesinden içe aktarılan satır (Fiyat Ajanı Katman 3 — sıfır riskli kaynak)."""
+    __tablename__ = "supplier_price_list_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    supplier_id = Column(Integer, ForeignKey("suppliers.id", ondelete="SET NULL"), nullable=True, index=True)
+    supplier_name = Column(String(150), nullable=True)
+    oem_code = Column(String(100), nullable=True)
+    oem_canonical = Column(String(100), nullable=False, index=True)   # Boşluk/tire/noktasız büyük harf
+    brand = Column(String(100), nullable=True)
+    description = Column(String(255), nullable=True)
+    list_price = Column(Numeric(10, 2), nullable=True)                # Dosyadaki ham fiyat
+    buy_price = Column(Numeric(10, 2), nullable=False)                # İskonto sonrası alış referansı
+    matched_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="SET NULL"), nullable=True, index=True)
+    import_batch = Column(String(40), nullable=False, index=True)
+    imported_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    imported_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+
+
 class AppSetting(Base):
     """Anahtar/değer ERP ayarları (örn. staff_max_discount_percent)."""
     __tablename__ = "app_settings"

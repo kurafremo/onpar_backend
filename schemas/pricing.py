@@ -174,6 +174,7 @@ class AgentRunSummary(BaseModel):
     updated_items: List[Dict[str, Any]] = []
     opportunity_details: List[Dict[str, Any]] = []
     validation_rejected_items: List[Dict[str, Any]] = []
+    scan_report: Optional[List[Dict[str, Any]]] = None
 
     model_config = ConfigDict(extra="ignore")
 

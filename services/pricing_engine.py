@@ -676,6 +676,64 @@ class PricingAgentEngine:
         except Exception as push_err:
             logger.warning(f"Fırsat push bildirimi hatası: {push_err}")
 
+    def _scan_report_entry(
+        self,
+        db: Session,
+        part: models.SparePart,
+        research: Optional[Dict[str, Any]],
+        validation_note: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """"Neden bulunamadı?" teşhis satırı (toplu tarama raporu)."""
+        from services.market_price_agent import MATCH_TYPE_LABELS
+
+        r = research or {}
+        match_type = r.get("match_type") or "NOT_FOUND"
+        entry: Dict[str, Any] = {
+            "part_id": part.id,
+            "name": part.name,
+            "brand": part.brand,
+            "oem_code": part.oem_code,
+            "barcode": part.barcode,
+            "buy_price": float(models.to_decimal(part.buy_price)),
+            "match_type": match_type,
+            "match_label": MATCH_TYPE_LABELS.get(match_type, match_type),
+            "reason_code": r.get("reason_code"),
+            "reason": r.get("reason"),
+            "median": r.get("median"),
+            "min": r.get("min"),
+            "max": r.get("max"),
+            "source_count": r.get("source_count") or 0,
+            "raw_offer_count": r.get("raw_offer_count") or 0,
+            "judge_summary": r.get("judge_summary") or {},
+            "ladder": r.get("ladder") or [],
+            "equivalent_median": (r.get("equivalent_reference") or {}).get("median"),
+        }
+        if match_type == "NOT_FOUND":
+            try:
+                from services.supplier_price_list import latest_supplier_reference
+
+                ref = latest_supplier_reference(db, part)
+            except Exception:
+                ref = None
+            if ref:
+                entry.update({
+                    "match_type": "SUPPLIER_LIST",
+                    "match_label": MATCH_TYPE_LABELS["SUPPLIER_LIST"],
+                    "supplier_price": ref["buy_price"],
+                    "supplier_name": ref["supplier_name"],
+                })
+        if validation_note:
+            entry["reason"] = f"Güvenlik duvarı reddetti: {validation_note}"
+            entry["reason_code"] = "VALIDATION_REJECTED"
+        if error:
+            entry["reason"] = f"Beklenmedik hata: {error[:160]}"
+            entry["reason_code"] = "ERROR"
+        if not entry["reason"] and entry["match_type"] == "NOT_FOUND":
+            entry["reason"] = "Güncel TL ilan bulunamadı"
+            entry["reason_code"] = "NO_LISTINGS"
+        return entry
+
     def _log_audit(self, db: Session, action: str, entity_id: int, details: Any):
         """AuditLog tablosuna kayıt oluşturur."""
         try:
@@ -721,7 +779,8 @@ class PricingAgentEngine:
             "errors": [],
             "updated_items": [],
             "opportunity_details": [],
-            "validation_rejected_items": []
+            "validation_rejected_items": [],
+            "scan_report": []
         }
 
         mode_badge = "[DRY-RUN (TEST)]" if is_dry_run else "[PRODUCTION]"
@@ -733,6 +792,8 @@ class PricingAgentEngine:
             oem = part.oem_code or "UNKNOWN"
             brand = part.brand or "UNKNOWN"
 
+            research = None
+            validation_note = None
             try:
                 agent_logger.info(f"👉 [{index}/{total_parts}] Parça İnceleniyor: {part.name} (Marka: {brand}, OEM: {oem}, Mevcut Alış: {part.buy_price} TL)")
 
@@ -749,8 +810,13 @@ class PricingAgentEngine:
                 scraped_results = await scraper.scrape_oem(
                     oem_code=oem,
                     brand=part.brand,
-                    part_name=part.name
+                    part_name=part.name,
+                    buy_price=float(models.to_decimal(part.buy_price)),
+                    barcode=part.barcode,
+                    category=part.category,
+                    vehicle=part.compatible_vehicles or part.model,
                 )
+                research = next((r.get("research") for r in scraped_results or [] if r.get("research")), None)
                 if not scraped_results:
                     logger.warning(f"OEM: {oem} için hiçbir kaynak yanıt vermedi. NOT_FOUND olarak işaretleniyor.")
                     if not is_dry_run:
@@ -762,6 +828,7 @@ class PricingAgentEngine:
                             reason_detail="Hiçbir kaynak yanıt vermedi"
                         )
                     summary_data["approvals_created"] += 1
+                    summary_data["scan_report"].append(self._scan_report_entry(db, part, research))
                     continue
 
                 processed_for_part = False
@@ -819,6 +886,7 @@ class PricingAgentEngine:
 
                     if action == "VALIDATION_REJECTED":
                         last_failure_reason = eval_result.get("validation_reason") or "Doğrulama reddedildi"
+                        validation_note = last_failure_reason
                         summary_data["validation_rejected"] += 1
                         summary_data["validation_rejected_items"].append({
                             "name": part.name,
@@ -882,12 +950,19 @@ class PricingAgentEngine:
                             reason_detail=last_failure_reason
                         )
                     summary_data["approvals_created"] += 1
+                summary_data["scan_report"].append(
+                    self._scan_report_entry(db, part, research, validation_note=None if processed_for_part else validation_note)
+                )
 
             except Exception as part_err:
                 err_msg = f"OEM {oem} ({part.name}) işlenirken beklenmedik hata: {str(part_err)}"
                 logger.error(err_msg, exc_info=True)
                 AgentStructuredAudit.product_error(oem_code=oem, error_message=str(part_err))
                 summary_data["errors"].append(err_msg)
+                try:
+                    summary_data["scan_report"].append(self._scan_report_entry(db, part, research, error=str(part_err)))
+                except Exception:
+                    pass
 
         duration = round(time.time() - start_time, 2)
         summary_msg = (
@@ -913,7 +988,8 @@ class PricingAgentEngine:
             duration_seconds=duration,
             updated_items=summary_data["updated_items"],
             opportunity_details=summary_data["opportunity_details"],
-            validation_rejected_items=summary_data["validation_rejected_items"]
+            validation_rejected_items=summary_data["validation_rejected_items"],
+            scan_report=summary_data["scan_report"],
         )
 
 

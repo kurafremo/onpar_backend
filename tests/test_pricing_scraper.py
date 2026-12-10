@@ -1,4 +1,4 @@
-"""3 katmanlı fiyat ajanı testleri (ağ yok; site/grounding/arama enjekte edilir)."""
+"""Fiyat ajanı ayrıştırma/devre kesici testleri (ağ yok; site/grounding/arama enjekte edilir)."""
 
 import json
 import os
@@ -87,82 +87,7 @@ class TestCircuitBreaker(unittest.TestCase):
         self.assertTrue(cb2.allow("y"))
 
 
-class TestResearchTiers(unittest.TestCase):
-    def setUp(self):
-        mpa.clear_cache()
-        mpa.site_breaker._fail.clear()
-        mpa.site_breaker._open_until.clear()
-        self._old = os.environ.pop("PRICE_SITE_TEMPLATES", None)
-        os.environ["PRICE_SITE_TEMPLATES"] = json.dumps([
-            {"name": "a.com", "search_url": "https://a.com/ara?q={q}"},
-            {"name": "b.com", "search_url": "https://b.com/arama?q={q}"},
-        ])
-
-    def tearDown(self):
-        os.environ.pop("PRICE_SITE_TEMPLATES", None)
-        if self._old is not None:
-            os.environ["PRICE_SITE_TEMPLATES"] = self._old
-        mpa.clear_cache()
-
-    def test_tier1_sites_enough_skip_grounding(self):
-        calls = []
-
-        def grounding(*a):
-            calls.append(a)
-            return None, [], None
-
-        fetch = fake_fetch_factory({"a.com": CARD_HTML, "b.com": JSONLD_HTML})
-        res = mpa.research_prices(OEM, "Renault", "Fren Balatası", api_key="k", use_cache=False,
-                                  fetch=fetch, grounding_fn=grounding, search_fn=no_search,
-                                  optional_search_fn=no_search)
-        self.assertEqual(res["status"], "FOUND")
-        self.assertEqual(res["count"], 2)
-        self.assertEqual(res["min"], 1250.0)
-        self.assertEqual(res["max"], 1310.5)
-        self.assertEqual(res["tiers_used"], ["SITES"])
-        self.assertEqual(calls, [])
-        self.assertEqual({s["source_name"] for s in res["sources"]}, {"a.com", "b.com"})
-        self.assertTrue(all(s["url"] for s in res["sources"]))
-
-    def test_tier2_grounding_when_sites_fail(self):
-        def grounding(api_key, prompt, tag):
-            return ([
-                {"source_name": "x.com", "url": "https://x.com/1", "price": 1400, "title": f"Renault {OEM} balata"},
-                {"source_name": "y.com", "url": "https://y.com/1", "price": "1350,00", "title": f"{OEM} Fren Balatası"},
-            ], [{"url": "https://x.com/1", "title": "x.com"}], "gemini")
-
-        res = mpa.research_prices(OEM, "Renault", "Fren Balatası", api_key="k", use_cache=False,
-                                  fetch=fake_fetch_factory({}), grounding_fn=grounding,
-                                  search_fn=no_search, optional_search_fn=no_search)
-        self.assertEqual(res["status"], "FOUND")
-        self.assertIn("GEMINI_GROUNDING", res["tiers_used"])
-        self.assertEqual(res["median"], 1375.0)
-
-    def test_ungrounded_llm_prices_ignored(self):
-        def grounding(api_key, prompt, tag):
-            return ([{"source_name": "x", "url": "u", "price": 999, "title": OEM}], [], "gemini")
-
-        res = mpa.research_prices(OEM, "Renault", "Balata", api_key="k", use_cache=False,
-                                  fetch=fake_fetch_factory({}), grounding_fn=grounding,
-                                  search_fn=no_search, optional_search_fn=no_search)
-        self.assertEqual(res["status"], "NOT_FOUND")
-        self.assertEqual(res["count"], 0)
-
-    def test_cache_12h(self):
-        fetch_calls = []
-
-        def fetch(url):
-            fetch_calls.append(url)
-            return fake_fetch_factory({"a.com": CARD_HTML, "b.com": JSONLD_HTML})(url)
-
-        kw = dict(api_key="k", fetch=fetch, grounding_fn=no_grounding, search_fn=no_search,
-                  optional_search_fn=no_search)
-        first = mpa.research_prices(OEM, "Renault", "Fren Balatası", **kw)
-        n = len(fetch_calls)
-        second = mpa.research_prices(OEM, "Renault", "Fren Balatası", **kw)
-        self.assertFalse(first["cached"])
-        self.assertTrue(second["cached"])
-        self.assertEqual(len(fetch_calls), n)
+# Katman/Query Ladder davranışı: tests/test_price_agent_v2.py
 
 
 class TestConsensusToApproval(unittest.TestCase):

@@ -1,12 +1,13 @@
 """
 On-Par ERP - Ortak Web Kanıt Katmanı (OEM çözümleyici + fiyat ajanı)
 
-Ek aylık ücretli abonelik gerektirmez:
-- `curl_cffi` (gerçek Chrome TLS parmak izi) ile doğrudan site istekleri; yoksa httpx'e düşer.
-- Site bazlı devre kesici (circuit breaker): art arda hata/engel alan site bir süre atlanır.
-- `ddgs` (DuckDuckGo) ücretsiz web araması.
-- Mevcut GEMINI_API_KEY ile resmi Google Search Grounding (`google_search` aracı).
-- Opsiyonel: SEARXNG_URL (kendi sunucunuz) veya SERPER_API_KEY varsa otomatik devreye girer.
+Yasal/etik uyum (Sıfır Bypass):
+- Yalnız standart `httpx`; TLS/tarayıcı taklidi YOK. Dürüst User-Agent: `OnParPriceMonitor/1.0 (+https://torosoto.com)`.
+- Her doğrudan sayfa isteğinden önce `/robots.txt` (24 saat önbellek) kontrolü; izin yoksa istek atılmaz.
+- 403/429/CAPTCHA/giriş duvarı dönen kaynak AŞILMAZ: 24 saatlik devre kesici açılır.
+- Aynı siteye istekler arası 3–5 sn (robots `Crawl-delay` daha büyükse o) bekleme.
+- Kişisel veri (satıcı ad/telefon/e-posta) toplanmaz: başlıklar `scrub_pii` ile temizlenir, kaynak adı yalnız alan adıdır.
+- Arama: resmi Gemini Google Search Grounding (`google_search`); ek olarak `ddgs` (PRICE_AGENT_DDGS=0 ile kapatılır).
 
 Tüm dış çağrılar hata yutar ve boş sonuç döner; uygulama asla bu katman yüzünden çökmez.
 """
@@ -20,14 +21,11 @@ import random
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
+import urllib.robotparser
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("onpar_web_evidence")
-
-try:  # Gerçekçi TLS parmak izi (JA3) - Cloudflare/anti-bot engellerini azaltır
-    from curl_cffi import requests as _cffi_requests  # type: ignore
-except Exception:  # pragma: no cover - opsiyonel bağımlılık
-    _cffi_requests = None
 
 try:
     from ddgs import DDGS  # type: ignore
@@ -37,11 +35,13 @@ except Exception:  # pragma: no cover
     except Exception:
         DDGS = None
 
-_USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-]
+HONEST_USER_AGENT = os.getenv("PRICE_AGENT_USER_AGENT") or "OnParPriceMonitor/1.0 (+https://torosoto.com)"
+ROBOTS_TTL_SEC = 24 * 3600
+BLOCK_COOLDOWN_SEC = 24 * 3600
+MIN_HOST_INTERVAL_SEC = 3.0
+MAX_HOST_INTERVAL_SEC = 5.0
+
+LOGIN_WALL_PATH_RE = re.compile(r"/(login|signin|sign-in|giris|giris-yap|uye-girisi|oturum-ac|hesabim/giris)\b", re.I)
 
 ANTIBOT_MARKERS = (
     "captcha",
@@ -91,6 +91,18 @@ class CircuitBreaker:
                 self._open_until[key] = time.monotonic() + self.cooldown_sec
                 logger.warning(f"[CIRCUIT] '{key}' için devre açıldı ({n} ardışık hata).")
 
+    def trip(self, key: str, cooldown_sec: Optional[float] = None) -> None:
+        """Engel (403/429/CAPTCHA/giriş duvarı) görüldüğünde devreyi ANINDA açar; aşma denemesi yapılmaz."""
+        with self._lock:
+            self._fail[key] = max(self._fail.get(key, 0), self.threshold)
+            self._open_until[key] = time.monotonic() + (cooldown_sec or self.cooldown_sec)
+        logger.warning(f"[CIRCUIT] '{key}' engel döndürdü; {int((cooldown_sec or self.cooldown_sec) / 3600)} saat atlanacak.")
+
+    def reset(self) -> None:
+        with self._lock:
+            self._fail.clear()
+            self._open_until.clear()
+
     def state(self) -> Dict[str, Any]:
         with self._lock:
             now = time.monotonic()
@@ -100,38 +112,206 @@ class CircuitBreaker:
             }
 
 
-site_breaker = CircuitBreaker()
+site_breaker = CircuitBreaker(threshold=3, cooldown_sec=BLOCK_COOLDOWN_SEC)
+
+
+# ---------------------------------------------------------------------------
+# robots.txt (24 saat önbellek)
+# ---------------------------------------------------------------------------
+def _fetch_robots_txt(url: str) -> Tuple[int, str]:
+    try:
+        import httpx
+
+        with httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": HONEST_USER_AGENT}) as c:
+            r = c.get(url)
+            return int(r.status_code), r.text or ""
+    except Exception as exc:
+        logger.info(f"[ROBOTS] {url} okunamadı: {type(exc).__name__}")
+        return 0, ""
+
+
+class RobotsCache:
+    """Origin bazlı robots.txt önbelleği.
+
+    200 → kurallar uygulanır; 404/410 → robots yok, izinli (RFC 9309);
+    401/403/429/5xx/ağ hatası → temkinli: TÜM site yasak sayılır.
+    """
+
+    def __init__(self, fetcher: Optional[Callable[[str], Tuple[int, str]]] = None, ttl_sec: float = ROBOTS_TTL_SEC):
+        self._fetcher = fetcher or _fetch_robots_txt
+        self.ttl_sec = ttl_sec
+        self._lock = threading.Lock()
+        self._cache: Dict[str, Tuple[float, str, Optional[urllib.robotparser.RobotFileParser]]] = {}
+
+    def _entry(self, origin: str):
+        with self._lock:
+            hit = self._cache.get(origin)
+        if hit and time.monotonic() - hit[0] < self.ttl_sec:
+            return hit
+        status, text = self._fetcher(origin + "/robots.txt")
+        parser = None
+        if status == 200:
+            mode = "rules"
+            parser = urllib.robotparser.RobotFileParser()
+            parser.parse((text or "").splitlines())
+        elif status in (404, 410):
+            mode = "allow_all"
+        else:
+            mode = "deny_all"
+        entry = (time.monotonic(), mode, parser)
+        with self._lock:
+            self._cache[origin] = entry
+        return entry
+
+    def allowed(self, url: str, user_agent: str = HONEST_USER_AGENT) -> bool:
+        p = urllib.parse.urlparse(url or "")
+        if p.scheme not in ("http", "https") or not p.netloc:
+            return False
+        _, mode, parser = self._entry(f"{p.scheme}://{p.netloc}")
+        if mode == "allow_all":
+            return True
+        if mode == "deny_all" or parser is None:
+            return False
+        return parser.can_fetch(user_agent, url)
+
+    def crawl_delay(self, url: str, user_agent: str = HONEST_USER_AGENT) -> Optional[float]:
+        p = urllib.parse.urlparse(url or "")
+        if not p.netloc:
+            return None
+        _, mode, parser = self._entry(f"{p.scheme}://{p.netloc}")
+        if parser is None:
+            return None
+        try:
+            d = parser.crawl_delay(user_agent)
+            return float(d) if d else None
+        except Exception:
+            return None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+
+robots_cache = RobotsCache()
+
+
+class HostRateLimiter:
+    """Aynı siteye ardışık istekler arasında en az 3–5 sn (veya robots Crawl-delay) bekletir."""
+
+    def __init__(self, sleep_fn: Callable[[float], None] = time.sleep):
+        self._sleep = sleep_fn
+        self._lock = threading.Lock()
+        self._last: Dict[str, float] = {}
+
+    def wait(self, host: str, crawl_delay: Optional[float] = None) -> float:
+        if os.getenv("WEB_EVIDENCE_NO_DELAY") == "1":
+            return 0.0
+        interval = max(random.uniform(MIN_HOST_INTERVAL_SEC, MAX_HOST_INTERVAL_SEC), float(crawl_delay or 0))
+        with self._lock:
+            now = time.monotonic()
+            last = self._last.get(host)
+            wait_s = max(0.0, (last + interval - now)) if last is not None else 0.0
+            self._last[host] = now + wait_s
+        if wait_s > 0:
+            self._sleep(wait_s)
+        return wait_s
+
+
+rate_limiter = HostRateLimiter()
 
 
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
 def looks_blocked(status: int, text: str) -> bool:
-    if status in (401, 403, 429, 503):
+    if status in (401, 403, 429):
         return True
     low = (text or "")[:20000].lower()
     return any(m in low for m in ANTIBOT_MARKERS)
 
 
-def http_get(url: str, timeout: float = 12.0) -> Tuple[int, str]:
-    """Gerçekçi tarayıcı parmak iziyle GET. Hata olursa (0, '') döner."""
+def looks_login_wall(status: int, final_url: Optional[str]) -> bool:
+    if status == 401:
+        return True
+    path = urllib.parse.urlparse(final_url or "").path
+    return bool(LOGIN_WALL_PATH_RE.search(path or ""))
+
+
+def host_of(url: Optional[str]) -> str:
+    return urllib.parse.urlparse(url or "").netloc.lower().replace("www.", "")
+
+
+def compliant_fetch(
+    url: str,
+    timeout: float = 12.0,
+    robots: Optional[RobotsCache] = None,
+    client: Optional[Any] = None,
+    limiter: Optional[HostRateLimiter] = None,
+    breaker: Optional[CircuitBreaker] = None,
+) -> Dict[str, Any]:
+    """Yasal uyumlu GET. Dönüş: {status, text, refused: None | 'ROBOTS' | 'CIRCUIT_OPEN' | 'BLOCKED' | 'LOGIN_WALL' | 'ERROR' | 'OFFLINE'}."""
+    if os.getenv("WEB_EVIDENCE_OFFLINE") == "1" and client is None:
+        return {"status": 0, "text": "", "refused": "OFFLINE"}
+    robots = robots or robots_cache
+    limiter = limiter or rate_limiter
+    breaker = breaker or site_breaker
+    host = host_of(url)
+    if not host:
+        return {"status": 0, "text": "", "refused": "ERROR"}
+    if not breaker.allow(host):
+        return {"status": 0, "text": "", "refused": "CIRCUIT_OPEN"}
+    if not robots.allowed(url):
+        logger.info(f"[ROBOTS] {url} robots.txt tarafından izin verilmiyor; istek atılmadı.")
+        return {"status": 0, "text": "", "refused": "ROBOTS"}
+    limiter.wait(host, robots.crawl_delay(url))
     headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.6,en;q=0.5",
+        "User-Agent": HONEST_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/ld+json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "tr-TR,tr;q=0.9",
     }
     try:
-        if _cffi_requests is not None:
-            r = _cffi_requests.get(url, impersonate="chrome", timeout=timeout, headers=headers, allow_redirects=True)
-            return int(r.status_code), r.text or ""
         import httpx
 
-        headers["User-Agent"] = random.choice(_USER_AGENTS)
-        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as c:
-            r = c.get(url)
-            return int(r.status_code), r.text or ""
+        own = client is None
+        c = client or httpx.Client(timeout=timeout, follow_redirects=True)
+        try:
+            r = c.get(url, headers=headers)
+        finally:
+            if own:
+                c.close()
+        status, text, final_url = int(r.status_code), r.text or "", str(r.url)
     except Exception as exc:
         logger.info(f"[HTTP] {url} isteği başarısız: {type(exc).__name__}: {exc}")
-        return 0, ""
+        breaker.failure(host)
+        return {"status": 0, "text": "", "refused": "ERROR"}
+    if looks_login_wall(status, final_url):
+        breaker.trip(host)
+        return {"status": status, "text": "", "refused": "LOGIN_WALL"}
+    if looks_blocked(status, text):
+        breaker.trip(host)
+        return {"status": status, "text": "", "refused": "BLOCKED"}
+    if status >= 500:
+        breaker.failure(host)
+    else:
+        breaker.success(host)
+    return {"status": status, "text": text, "refused": None}
+
+
+def http_get(url: str, timeout: float = 12.0) -> Tuple[int, str]:
+    """Geriye uyumlu imza: robots/devre kesici/bekleme kurallarına uyan GET. Reddedilirse (0, '')."""
+    res = compliant_fetch(url, timeout=timeout)
+    return (res["status"] if not res["refused"] else 0), res["text"]
+
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+_PHONE_RE = re.compile(r"(?:\+?90[\s-]?)?\(?0?5\d{2}\)?[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}")
+
+
+def scrub_pii(text: Optional[str]) -> str:
+    """İlan başlığından e-posta ve telefon numarası gibi kişisel verileri siler."""
+    t = _EMAIL_RE.sub("", text or "")
+    t = _PHONE_RE.sub("", t)
+    return re.sub(r"\s{2,}", " ", t).strip()
 
 
 def polite_delay(min_sec: float = 0.4, max_sec: float = 1.4) -> None:
@@ -222,7 +402,7 @@ def extract_jsonld_products(html: str, base_url: Optional[str] = None) -> List[D
 # ---------------------------------------------------------------------------
 def ddgs_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
     """DuckDuckGo (ddgs) ücretsiz metin araması."""
-    if DDGS is None or os.getenv("WEB_EVIDENCE_OFFLINE") == "1":
+    if DDGS is None or os.getenv("WEB_EVIDENCE_OFFLINE") == "1" or os.getenv("PRICE_AGENT_DDGS", "1") == "0":
         return []
     try:
         with DDGS() as d:

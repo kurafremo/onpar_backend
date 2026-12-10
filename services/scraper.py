@@ -724,7 +724,11 @@ class AutomotiveMarketScraper:
         oem_code: Optional[str] = None,
         brand: Optional[str] = None,
         part_name: Optional[str] = None,
-        save_traces: Optional[bool] = None
+        save_traces: Optional[bool] = None,
+        buy_price: Optional[float] = None,
+        barcode: Optional[str] = None,
+        category: Optional[str] = None,
+        vehicle: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         3 katmanlı fiyat ajanı (market_price_agent) ile araştırır. Sonuç bulunursa
@@ -739,7 +743,10 @@ class AutomotiveMarketScraper:
             try:
                 from services.market_price_agent import research_prices
                 research = await asyncio.to_thread(
-                    research_prices, cleaned_oem, brand, part_name, settings.GEMINI_API_KEY
+                    lambda: research_prices(
+                        cleaned_oem, brand, part_name, settings.GEMINI_API_KEY,
+                        barcode=barcode, category=category, vehicle=vehicle, buy_price=buy_price,
+                    )
                 )
             except Exception as exc:
                 logger.warning(f"Çok katmanlı fiyat ajanı hata verdi: {exc}")
@@ -752,17 +759,20 @@ class AutomotiveMarketScraper:
                 "raw_content": "",
                 "anti_bot_detected": False,
                 "engine_used": "market_price_agent",
-                "error": None if research.get("count") else "; ".join(research.get("warnings") or []) or "Geçerli fiyat bulunamadı",
+                "error": None if research.get("count") else (research.get("reason") or "; ".join(research.get("warnings") or []) or "Geçerli fiyat bulunamadı"),
                 "extracted_prices": [s.get("price") for s in research.get("sources") or []],
                 "median_price": research.get("median"),
                 "shopping_items": [],
                 "brand": (brand or "").strip(),
                 "oem_code": cleaned_oem,
                 "consensus": research if research.get("count") else None,
+                "research": research,
             })
-            if research.get("count") or not getattr(settings, "PRICE_AGENT_LEGACY_GOOGLE", False):
-                return results
-        results.extend(await self.scrape_google_shopping_legacy(oem_code, brand, part_name, save_traces))
+            if getattr(settings, "PRICE_AGENT_LEGACY_GOOGLE", False):
+                # Yasal uyum: Google Shopping kazıma + UA rotasyonu (robots/ToS ihlali) kalıcı olarak kapalı.
+                logger.warning("PRICE_AGENT_LEGACY_GOOGLE yok sayıldı: eski Google kazıma yolu yasal uyum gereği devre dışı.")
+            return results
+        logger.warning("PRICE_AGENT_MULTI_TIER kapalı; yasal uyumlu fiyat ajanı dışında kaynak kullanılmaz.")
         return results
 
     async def scrape_google_shopping_legacy(
