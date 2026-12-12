@@ -13,6 +13,7 @@ from api.deps import get_current_user, require_admin
 from config.settings import settings
 from database import get_db
 from schemas.onpar import DeviceTokenCreate
+from services.rate_limiter import bulk_scan_limiter
 from services.scheduler import agent_scheduler
 
 system_router = APIRouter(tags=["Sistem, Sağlık, Sürüm & Denetim"])
@@ -121,6 +122,7 @@ async def manuel_ajan_tetikle(
     current_user: models.User = Depends(require_admin),
 ):
     """Ajanı zamanlayıcıyı beklemeden manuel olarak anında tetikler (Yalnızca Patron/Yönetici)."""
+    bulk_scan_limiter.hit(f"user:{current_user.id}")
     background_tasks.add_task(agent_scheduler.execute_agent_job)
     return {
         "status": "success",

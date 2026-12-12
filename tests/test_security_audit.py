@@ -151,6 +151,7 @@ class TestSecurityAuditAndDoubleKasa(unittest.TestCase):
     def test_register_blocks_admin_privilege_escalation_without_master_key(self):
         res = self.client.post(
             "/register",
+            headers=self.admin_headers,
             json={
                 "username": "attacker_admin",
                 "password": "Password123",

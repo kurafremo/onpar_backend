@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 import models
 from api.deps import (
+    enforce_collection_discount,
     get_client_ip,
     get_current_user,
     get_or_create_kasa,
@@ -123,6 +124,7 @@ def add_customer_transaction(
         if tx_type == "TAHSILAT" and trans_in.discount_amount
         else Decimal("0.00")
     )
+    enforce_collection_discount(db, current_user, amount_dec, discount_dec)
     if discount_dec > Decimal("0.00"):
         db.add(
             models.CustomerTransaction(

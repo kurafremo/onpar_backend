@@ -153,6 +153,9 @@ app = FastAPI(
     version=settings.APP_LATEST_VERSION,
     description="Enterprise Seviye Otomotiv Yedek Parça, Tamirhane ve Stok Yönetim Sistemi",
     lifespan=lifespan,
+    docs_url=None if settings.IS_PRODUCTION else "/docs",
+    redoc_url=None if settings.IS_PRODUCTION else "/redoc",
+    openapi_url=None if settings.IS_PRODUCTION else "/openapi.json",
 )
 
 # --- CORS & GÜVENLİK BAŞLIKLARI ---

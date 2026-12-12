@@ -4,6 +4,7 @@ On-Par Enterprise ERP - API Dependencies, Authentication, RBAC & Shared Accounti
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import ipaddress
 import json
 import logging
 import re
@@ -32,16 +33,28 @@ def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
 
+def _is_public_ip(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
+
+
 def get_client_ip(request: Optional[Request]) -> str:
+    """Gerçek istemci IP'si. Vekil başlıklarına yalnız istek tünel/vekilden (özel ağ) geldiyse güvenilir;
+    doğrudan internetten bağlanan istemci bu başlıkları uydurup hız sınırını aşamaz."""
     if request is None:
         return "unknown"
+    peer = request.client.host if request.client else "unknown"
+    if _is_public_ip(peer):
+        return peer
     cf_ip = request.headers.get("cf-connecting-ip")
     if cf_ip:
         return cf_ip.strip()
     xff = request.headers.get("x-forwarded-for")
     if xff:
         return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    return peer
 
 
 def log_audit_trail(
@@ -538,6 +551,14 @@ def enforce_discount_policy(
                     "Onaylıyorsanız işlemi 'zararına satışı onayla' ile tekrar gönderin."
                 ),
             )
+
+
+def enforce_collection_discount(db: Session, user: Any, amount: Decimal, discount: Decimal) -> None:
+    """Cari tahsilat iskontosu/yuvarlaması da personel indirim limitine tabidir."""
+    if discount > Decimal("0.00"):
+        enforce_discount_policy(
+            db, user, gross=amount + discount, net=amount, cost=Decimal("0.00")
+        )
 
 
 def require_admin(current_user: models.User = Depends(get_current_user)) -> models.User:

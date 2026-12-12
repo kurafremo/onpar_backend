@@ -8,6 +8,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
+def parse_origins(raw: str, allow_wildcard: bool) -> List[str]:
+    """Virgüllü origin listesini çözer; üretimde `*` yok sayılır."""
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    return [o for o in origins if allow_wildcard or o != "*"]
+
+
 class Settings:
     # --- PROJE VE GÜVENLİK AYARLARI ---
     PROJECT_NAME: str = "On-Par Otomotiv ERP"
@@ -23,6 +30,10 @@ class Settings:
         "https://torosoto.com/downloads/OnPar_Toros_ERP_Setup_v4.7.0.exe",
     )
 
+    # "production" / "prod": API dokümantasyonu kapanır, CORS yalnız ALLOWED_ORIGINS listesine açılır.
+    ENVIRONMENT: str = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
+    IS_PRODUCTION: bool = ENVIRONMENT in ("production", "prod")
+
     SECRET_KEY: str = os.getenv(
         "SECRET_KEY",
         "ONPAR_ENTERPRISE_SECRET_KEY_SUPER_SECURE_2026_CHANGE_ME",
@@ -36,15 +47,17 @@ class Settings:
     )
     # Yeni yönetici (admin/patron) kaydı için sunucu tarafında doğrulanan anahtar
     ADMIN_MASTER_KEY: str = os.getenv("ADMIN_MASTER_KEY", "").strip()
-    # Virgülle ayrılmış izinli CORS origin listesi
-    CORS_ALLOWED_ORIGINS: List[str] = [
-        o.strip()
-        for o in os.getenv(
-            "CORS_ALLOWED_ORIGINS",
-            "https://api.torosoto.com,https://torosoto.com,http://localhost:3000,http://localhost:8000,http://127.0.0.1:8000",
-        ).split(",")
-        if o.strip()
-    ]
+    # Virgülle ayrılmış izinli CORS origin listesi (eski ad: CORS_ALLOWED_ORIGINS)
+    CORS_ALLOWED_ORIGINS: List[str] = parse_origins(
+        os.getenv("ALLOWED_ORIGINS")
+        or os.getenv("CORS_ALLOWED_ORIGINS")
+        or (
+            "https://torosoto.com,https://www.torosoto.com"
+            if IS_PRODUCTION
+            else "https://api.torosoto.com,https://torosoto.com,http://localhost:3000,http://localhost:8000,http://127.0.0.1:8000"
+        ),
+        allow_wildcard=not IS_PRODUCTION,
+    )
 
     # --- AI MODEL AYARLARI & OTOMATİK YEDEK (FALLBACK) ZİNCİRİ ---
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")

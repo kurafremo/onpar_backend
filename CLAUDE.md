@@ -46,6 +46,13 @@ Statik yollar (`/api/toros/vehicles/lookup/{plate}`) dinamik yollardan (`/api/to
 Alembic yok. Yeni sütun → `models.py` + `main.py::ensure_database_schema_columns` içindeki `migrations` sözlüğüne
 `("sütun", "DDL")` ekle. Yeni tablo → `Base.metadata.create_all` zaten oluşturur.
 
+## Güvenlik (Faz 0)
+
+- Sunucu `.env`: `ENV=production` (docs/redoc/openapi kapanır), `ALLOWED_ORIGINS=https://...` (virgüllü; üretimde `*` yok sayılır).
+- `/register` yalnız Patron/Yönetici token'ı ile; boş veritabanında ilk patron `ADMIN_MASTER_KEY` ile açılır.
+- Yeni Gemini/AI ucu → `services/rate_limiter.py` (`ai_limiter` / `bulk_scan_limiter`). Yeni `UploadFile` ucu → `services/upload_security.py::read_validated_upload`.
+- İndirim yazan her uç `enforce_discount_policy` / `enforce_collection_discount` çağırır.
+
 ## Doğrulama
 
 ```powershell

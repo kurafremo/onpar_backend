@@ -24,6 +24,7 @@ from api.deps import (
     record_cash_transaction,
     require_admin,
     is_manager_or_owner,
+    enforce_collection_discount,
     enforce_discount_policy,
     display_vehicle_plate,
     normalize_vehicle_plate,
@@ -859,6 +860,7 @@ def add_toros_customer_transaction(
         if tx_type == "TAHSILAT" and tx_in.discount_amount
         else Decimal("0.00")
     )
+    enforce_collection_discount(db, current_user, amount_dec, discount_dec)
 
     if tx_type == "BORCLANDIRMA":
         tc.balance = to_decimal(cur_bal + amount_dec)
@@ -2855,7 +2857,16 @@ def update_work_order_status(
                 status_code=400,
                 detail="Ödemesi alınmış veya kapanmış iş emrinde iskonto değiştirilemez.",
             )
-        wo.discount_amount = to_decimal(status_in.discount_amount)
+        new_discount = to_decimal(status_in.discount_amount)
+        if new_discount != to_decimal(wo.discount_amount):
+            items_total = to_decimal(
+                sum((to_decimal(i.total_price) for i in (wo.items or [])), Decimal("0.00"))
+            )
+            enforce_discount_policy(
+                db, current_user, gross=items_total, net=to_decimal(items_total - new_discount),
+                cost=_work_order_cost(wo), allow_below_cost=True,
+            )
+        wo.discount_amount = new_discount
         recalculate_work_order_totals(wo)
 
     if new_status == "CLOSED" and old_status != "CLOSED":

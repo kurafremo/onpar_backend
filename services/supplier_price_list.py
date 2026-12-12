@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
-MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_ROWS = 50_000
 SUPPLIER_REF_MAX_AGE_DAYS = 45
 
@@ -76,7 +76,7 @@ def read_table(filename: str, content: bytes) -> List[List[Any]]:
     if not content:
         raise SupplierListError("Dosya boş.")
     if len(content) > MAX_FILE_BYTES:
-        raise SupplierListError("Dosya 8 MB sınırını aşıyor.")
+        raise SupplierListError("Dosya 10 MB sınırını aşıyor.")
     name = (filename or "").lower()
     if name.endswith((".xlsx", ".xlsm")) or content[:2] == b"PK":
         try:

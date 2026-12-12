@@ -26,6 +26,10 @@ class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class UserStatusUpdate(BaseModel):
+    is_active: bool
+
+
 class Token(BaseModel):
     access_token: str
     refresh_token: Optional[str] = None

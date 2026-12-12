@@ -106,6 +106,11 @@ def create_supplier(
 ):
     """Yeni bir tedarikçi (toptancı/satıcı) cari kartı açar."""
     initial_balance = sup_in.balance or 0.0
+    if initial_balance != 0 and not is_manager_or_owner(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Açılış devir bakiyesini yalnızca Patron girebilir. Tedarikçiyi 0 bakiye ile kaydedin.",
+        )
     dumped = sup_in.model_dump()
     if "notes" in dumped and dumped["notes"] and not dumped.get("note"):
         dumped["note"] = dumped["notes"]

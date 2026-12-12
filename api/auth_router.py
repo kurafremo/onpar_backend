@@ -4,10 +4,10 @@ On-Par Enterprise ERP - Authentication, RBAC & User Account Router
 
 import hmac
 import time
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.security import OAuth2PasswordRequestForm
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
 import models
@@ -19,6 +19,7 @@ from api.deps import (
     get_current_user,
     get_password_hash,
     log_audit_trail,
+    require_admin,
     verify_password,
 )
 from config.settings import settings
@@ -29,11 +30,13 @@ from schemas.onpar import (
     Token,
     UserCreate,
     UserResponse,
+    UserStatusUpdate,
 )
+from services.rate_limiter import login_limiter, password_limiter
 
 auth_router = APIRouter(tags=["Kimlik Doğrulama & Kullanıcılar"])
 
-ALLOWED_PUBLIC_ROLES = {
+STAFF_ROLES = {
     "parts_sales",
     "mechanic",
     "çalışan",
@@ -47,6 +50,30 @@ FAILED_LOGIN_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
 RATE_LIMIT_LOGIN_MAX = 5
 RATE_LIMIT_LOGIN_WINDOW = 300  # 5 dakika
 RATE_LIMIT_MAX_BUCKETS = 2000
+
+_optional_oauth2 = OAuth2PasswordBearer(tokenUrl="login", auto_error=False)
+
+
+def _master_key_valid(supplied: str) -> bool:
+    expected = settings.ADMIN_MASTER_KEY
+    return bool(expected and supplied) and hmac.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8")
+    )
+
+
+def get_register_actor(
+    token: Optional[str] = Depends(_optional_oauth2), db: Session = Depends(get_db)
+) -> Optional[models.User]:
+    """Hesabı açan Patron/Yönetici. Yalnız hiç kullanıcı yokken (ilk kurulum) None döner."""
+    if token:
+        return require_admin(get_current_user(token=token, db=db))
+    if db.query(models.User.id).first() is None:
+        return None
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Yeni hesapları yalnızca giriş yapmış Patron/Yönetici açabilir. Lütfen yöneticinize başvurun.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 @auth_router.post(
@@ -62,33 +89,29 @@ RATE_LIMIT_MAX_BUCKETS = 2000
     "/api/register/", response_model=UserResponse, status_code=status.HTTP_201_CREATED
 )
 def register(
-    user_in: UserCreate, db: Session = Depends(get_db), req: Request = None
+    user_in: UserCreate,
+    db: Session = Depends(get_db),
+    actor: Optional[models.User] = Depends(get_register_actor),
+    req: Request = None,
 ):
+    """Patron/Yönetici yeni personel hesabı açar. İlk kurulumda (boş tablo) Patron Anahtarı ile ilk patron açılır."""
     clean_username = user_in.username.strip()
     if len(clean_username) < 3:
         raise HTTPException(
             status_code=400, detail="Kullanici adi en az 3 karakter olmalidir."
         )
 
-    user_count = db.query(models.User).count()
     requested_role = (user_in.role or "parts_sales").strip().lower()
     supplied_master_key = (user_in.master_key or "").strip()
 
-    if user_count == 0:
-        assigned_role = "patron"
-    elif requested_role in ADMIN_ROLES or supplied_master_key:
-        expected_key = settings.ADMIN_MASTER_KEY
-        if (
-            not expected_key
-            or not supplied_master_key
-            or not hmac.compare_digest(supplied_master_key, expected_key)
-        ):
+    if actor is None or requested_role in ADMIN_ROLES or supplied_master_key:
+        if not _master_key_valid(supplied_master_key):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Yonetici (Patron/Admin) hesabi olusturmak icin gecerli Patron Anahtari zorunludur.",
             )
         assigned_role = "patron"
-    elif requested_role in ALLOWED_PUBLIC_ROLES:
+    elif requested_role in STAFF_ROLES:
         assigned_role = requested_role
     else:
         assigned_role = "parts_sales"
@@ -129,9 +152,9 @@ def register(
         db,
         "CREATE",
         "users",
+        actor.id if actor else new_user.id,
         new_user.id,
-        new_user.id,
-        f"Kullanici kayit oldu: {new_user.username} (Rol: {new_user.role})",
+        f"Kullanici hesabi acildi: {new_user.username} (Rol: {new_user.role})",
         get_client_ip(req),
     )
     return new_user
@@ -147,6 +170,7 @@ def login(
     db: Session = Depends(get_db),
 ):
     ip = get_client_ip(request)
+    login_limiter.hit(ip)
     uname_key = (form_data.username or "").strip().lower()
     rate_key = f"{ip}:{uname_key}"
     now = time.time()
@@ -241,6 +265,55 @@ def get_me(current_user: models.User = Depends(get_current_user)):
     return current_user
 
 
+@auth_router.get("/users", response_model=List[UserResponse])
+@auth_router.get("/users/", response_model=List[UserResponse])
+@auth_router.get("/api/users", response_model=List[UserResponse])
+@auth_router.get("/api/users/", response_model=List[UserResponse])
+def list_users(
+    db: Session = Depends(get_db), current_user: models.User = Depends(require_admin)
+):
+    """Patron: aktif ve pasif tüm personel hesapları."""
+    return (
+        db.query(models.User)
+        .order_by(models.User.is_active.desc(), models.User.username.asc())
+        .all()
+    )
+
+
+@auth_router.put("/users/{user_id}/status", response_model=UserResponse)
+@auth_router.put("/users/{user_id}/status/", response_model=UserResponse)
+@auth_router.put("/api/users/{user_id}/status", response_model=UserResponse)
+@auth_router.put("/api/users/{user_id}/status/", response_model=UserResponse)
+def update_user_status(
+    user_id: int,
+    payload: UserStatusUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    """Patron: personeli pasife alır / yeniden açar. Pasif hesabın açık oturumu da anında geçersizleşir."""
+    if user_id == current_user.id and not payload.is_active:
+        raise HTTPException(status_code=400, detail="Kendi hesabınızı pasife alamazsınız.")
+    target = (
+        db.query(models.User).filter(models.User.id == user_id).with_for_update().first()
+    )
+    if not target:
+        raise HTTPException(status_code=404, detail="Kullanıcı bulunamadı.")
+    target.is_active = payload.is_active
+    db.commit()
+    db.refresh(target)
+    log_audit_trail(
+        db,
+        "UPDATE",
+        "users",
+        current_user.id,
+        target.id,
+        f"Personel {'aktif edildi' if target.is_active else 'pasife alındı'}: {target.username}",
+        get_client_ip(request),
+    )
+    return target
+
+
 @auth_router.post("/auth/change-password")
 @auth_router.post("/auth/change-password/")
 @auth_router.post("/api/auth/change-password")
@@ -254,6 +327,7 @@ def change_password(
     current_user: models.User = Depends(get_current_user),
 ):
     """Giriş yapmış kullanıcının mevcut şifresini doğrulayarak şifresini güvenli biçimde günceller."""
+    password_limiter.hit(f"user:{current_user.id}")
     if not verify_password(payload.current_password, current_user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

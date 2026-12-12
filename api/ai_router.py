@@ -21,6 +21,7 @@ from config.settings import settings
 from database import SessionLocal, get_db
 from api.deps import get_current_user, is_manager_or_owner, require_admin
 from schemas.onpar import SmartBarcodeRequest
+from services.rate_limiter import ai_limiter
 from services.llm_extractor import (
     GeminiServiceError,
     clean_llm_json_response,
@@ -218,6 +219,7 @@ async def start_ai_report_job(
     İstemci (Frontend) istek attığında işlemi hemen arka planda başlatır ve
     milisaniyeler içinde `job_id` ile `status: "pending"` döner.
     """
+    ai_limiter.hit(f"user:{current_user.id}")
     _cleanup_old_jobs()
 
     job_id = str(uuid.uuid4())
@@ -308,6 +310,7 @@ def ai_smart_barcode(
     Yanıt: {status, model_used, data:{name, brand, model, oem_code, manufacturer_code,
     oem_alternatives, confidence, verified, verification_status, sources, warning, ...}}
     """
+    ai_limiter.hit(f"user:{current_user.id}")
     from services.part_resolver import resolve_part
 
     effective_key = (

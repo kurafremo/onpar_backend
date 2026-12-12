@@ -24,7 +24,9 @@ from schemas.pricing import (
     AgentStatusResponse,
     SparePartApprovalItem
 )
+from services.rate_limiter import ai_limiter, bulk_scan_limiter
 from services.scheduler import agent_scheduler
+from services.upload_security import LIST_EXTENSIONS, MAX_LIST_BYTES, read_validated_upload
 
 pricing_router = APIRouter(tags=["AI Fiyatlandırma & Fırsat Ajanı"])
 
@@ -425,6 +427,7 @@ def trigger_agent_manual_run(
             "message": "Ajan zaten aktif bir tarama yürütüyor. Lütfen tamamlanmasını bekleyin."
         }
 
+    bulk_scan_limiter.hit(f"user:{current_user.id}")
     # Arka plan görevi olarak non-blocking başlat
     background_tasks.add_task(agent_scheduler.execute_agent_job, dry_run=dry_run)
     mode_text = " [DRY-RUN MODU]" if dry_run else ""
@@ -458,6 +461,7 @@ async def research_market_price(
     current_user: models.User = Depends(get_current_user),
 ):
     """3 katmanlı ajanla tek parça için canlı Min/Medyan/Max + kaynak raporu (katalog fiyatı değişmez)."""
+    ai_limiter.hit(f"user:{current_user.id}")
     oem, brand, name = payload.oem_code, payload.brand, payload.part_name
     mpn, barcode = payload.mpn, payload.barcode
     catalog_buy = catalog_sell = None
@@ -529,10 +533,10 @@ async def import_supplier_price_list(
     Fiyat Onay Masası'na PENDING olarak önerilir (alış fiyatı doğrudan DEĞİŞMEZ).
     """
     from services.supplier_price_list import (
-        MAX_FILE_BYTES, SupplierListError, apply_supplier_list, canonical, match_to_parts, parse_supplier_rows,
+        SupplierListError, apply_supplier_list, canonical, match_to_parts, parse_supplier_rows,
     )
 
-    content = await file.read(MAX_FILE_BYTES + 1)
+    content = await read_validated_upload(file, LIST_EXTENSIONS, MAX_LIST_BYTES)
     if supplier_id is not None:
         sup = db.query(models.Supplier).filter(models.Supplier.id == supplier_id).first()
         if not sup:
