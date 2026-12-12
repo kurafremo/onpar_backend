@@ -98,40 +98,6 @@ class AgentStructuredAudit:
         agent_logger.log(log_level, msg, extra=extra)
 
     @classmethod
-    def request_started(cls, url: str, method: str, user_agent: str, source_site: str, oem_code: str):
-        cls.log(
-            event="SCRAPER_HTTP_REQUEST_STARTED",
-            level="INFO",
-            message=f"🌐 [{source_site}] HTTP GET isteği gönderiliyor -> {url} (OEM: {oem_code})",
-            url=url,
-            method=method,
-            user_agent=user_agent,
-            source_site=source_site,
-            oem_code=oem_code
-        )
-
-    @classmethod
-    def response_received(cls, url: str, status_code: int, duration_ms: float, 
-                          content_length: int, source_site: str, oem_code: str, 
-                          trace_html: Optional[str] = None, trace_screenshot: Optional[str] = None,
-                          anti_bot_detected: bool = False):
-        level = "WARNING" if status_code >= 400 or anti_bot_detected else "INFO"
-        cls.log(
-            event="SCRAPER_HTTP_RESPONSE_RECEIVED",
-            level=level,
-            message=f"📥 [{source_site}] HTTP Yanıt: {status_code} ({duration_ms:.0f}ms, {content_length} bytes, AntiBot={anti_bot_detected})",
-            url=url,
-            status_code=status_code,
-            duration_ms=round(duration_ms, 2),
-            content_length=content_length,
-            source_site=source_site,
-            oem_code=oem_code,
-            trace_html=trace_html,
-            trace_screenshot=trace_screenshot,
-            anti_bot_detected=anti_bot_detected
-        )
-
-    @classmethod
     def price_parsed(cls, oem_code: str, price: float, currency: str, in_stock: bool, 
                      source_site: str, source_url: str, dry_run: bool):
         cls.log(

@@ -70,7 +70,7 @@ async def main():
     if args.test_scrape:
         oem = args.test_scrape.strip()
         brand = args.brand.strip() if args.brand else None
-        print(f"\n🚀 Doğrudan Google Shopping Scraper Testi Başlatılıyor: OEM={oem}, Marka={brand or 'Belirtilmedi'}")
+        print(f"\n🚀 Doğrudan Fiyat Ajanı Testi Başlatılıyor: OEM={oem}, Marka={brand or 'Belirtilmedi'}")
         results = await scraper.scrape_oem(oem_code=oem, brand=brand, save_traces=not args.no_traces)
         print(f"\n✅ Tarama tamamlandı. {len(results)} kaynak taranmıştır:")
         for r in results:
@@ -80,8 +80,6 @@ async def main():
             print(f"HTTP Kodu: {r.get('status_code')}")
             print(f"Anti-Bot Tespiti: {r.get('anti_bot_detected')}")
             print(f"Motor: {r.get('engine_used')}")
-            print(f"HTML Trace: {r.get('html_trace_path')}")
-            print(f"Screenshot Trace: {r.get('screenshot_path')}")
             content_preview = r.get('raw_content', '')[:200].replace('\n', ' ')
             print(f"İçerik Özeti ({len(r.get('raw_content', ''))} karakter): {content_preview}...")
             if r.get('error'):

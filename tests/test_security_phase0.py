@@ -1,5 +1,6 @@
 """Faz 0 güvenlik sertleştirmesi: kayıt, üretim ayarları, hız sınırı, yükleme ve indirim yetkisi."""
 
+import atexit
 import io
 import os
 import subprocess
@@ -25,7 +26,7 @@ import models
 from api.auth_router import FAILED_LOGIN_ATTEMPTS
 from api.deps import create_access_token, get_client_ip, set_app_setting
 from config.settings import parse_origins, settings
-from database import get_db
+from database import engine as app_engine, get_db
 from main import app, get_password_hash
 from services import rate_limiter
 from services.upload_security import (
@@ -36,6 +37,9 @@ from services.upload_security import (
     stored_filename,
     validate_upload,
 )
+
+# main.py içe aktarılırken açılan bellek içi motor süreç sonunda kapatılır (ResourceWarning önlenir).
+atexit.register(app_engine.dispose)
 
 LIMITERS = (
     rate_limiter.login_limiter,
@@ -134,9 +138,25 @@ class TestFirstInstall(Phase0Base):
         self.assertEqual(r.json()["role"], "patron")
 
 
+STRONG_KEY = "k7Qe9vT2xLm4Rz8Wc1Yb6Nh3Jp5Sd0Fg"  # yalnız test değeri (32 karakter)
+PG_URL = "postgresql://kullanici:sifre@127.0.0.1:1/yok"  # bağlanılmaz; yalnız adres biçimi
+
+
+def run_python(code, **env):
+    """Kodu temiz bir süreçte çalıştırır; boş değerler yereldeki .env'in araya girmesini önler."""
+    return subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", code], cwd=BACKEND_DIR, env={**os.environ, **env},
+        capture_output=True, text=True, encoding="utf-8", timeout=120,
+    )
+
+
 class TestProductionSettings(unittest.TestCase):
     def _run(self, env_value, **extra):
+        # Üretim ayarı gerçek PostgreSQL adresi ister; motor, ağa çıkmamak için bellek içi SQLite'a çevrilir.
         code = (
+            "import sqlalchemy\n"
+            "real = sqlalchemy.create_engine\n"
+            "sqlalchemy.create_engine = lambda url, **kw: real('sqlite:///:memory:')\n"
             "from fastapi.testclient import TestClient\n"
             "from main import app\n"
             "from config.settings import settings\n"
@@ -144,11 +164,10 @@ class TestProductionSettings(unittest.TestCase):
             "print('RESULT', *[c.get(p).status_code for p in ('/docs', '/redoc', '/openapi.json')],"
             " ','.join(settings.CORS_ALLOWED_ORIGINS))\n"
         )
-        env = {
-            **os.environ, "ENV": env_value, "SQLALCHEMY_DATABASE_URL": "sqlite:///:memory:",
+        out = run_python(code, **{
+            "ENV": env_value, "SQLALCHEMY_DATABASE_URL": PG_URL, "SECRET_KEY": STRONG_KEY,
             "ALLOWED_ORIGINS": "", "CORS_ALLOWED_ORIGINS": "", **extra,
-        }
-        out = subprocess.run([sys.executable, "-c", code], cwd=BACKEND_DIR, env=env, capture_output=True, text=True, timeout=120)
+        })
         line = [ln for ln in out.stdout.splitlines() if ln.startswith("RESULT")]
         self.assertTrue(line, out.stderr[-2000:])
         return line[0].split()[1:]
@@ -165,6 +184,62 @@ class TestProductionSettings(unittest.TestCase):
 
     def test_parse_origins(self):
         self.assertEqual(parse_origins(" https://a.com/ , ,*", allow_wildcard=False), ["https://a.com"])
+
+
+class TestProductionStartupGuards(unittest.TestCase):
+    """ENV=production iken eksik/SQLite veritabanı veya zayıf SECRET_KEY ile süreç başlamamalı."""
+
+    def _start(self, module="database", **env):
+        return run_python(f"import {module}\nprint('BASLADI')", **{
+            "ENV": "production", "SQLALCHEMY_DATABASE_URL": PG_URL, "SECRET_KEY": STRONG_KEY, **env,
+        })
+
+    def _assert_refused(self, out, expected):
+        self.assertNotEqual(out.returncode, 0)
+        self.assertNotIn("BASLADI", out.stdout)
+        self.assertIn(expected, out.stderr + out.stdout)
+
+    def test_missing_or_sqlite_database_url_is_refused(self):
+        for url in ("", "   ", "sqlite:///./onpar_local_dev.db", "SQLite:///:memory:"):
+            with self.subTest(url=url):
+                self._assert_refused(self._start(SQLALCHEMY_DATABASE_URL=url), "SQLALCHEMY_DATABASE_URL")
+
+    def test_api_entrypoint_is_refused_too(self):
+        self._assert_refused(self._start("main", SQLALCHEMY_DATABASE_URL=""), "SQLALCHEMY_DATABASE_URL")
+        self._assert_refused(self._start("main", SECRET_KEY="kisa"), "SECRET_KEY")
+
+    def test_weak_secret_key_is_refused_without_leaking_it(self):
+        weak = (
+            "",
+            "ONPAR_ENTERPRISE_SECRET_KEY_SUPER_SECURE_2026_CHANGE_ME",
+            "BURAYI_DEGISTIR_" + "x" * 32,
+            STRONG_KEY[:31],
+            STRONG_KEY[:31] + " ",
+        )
+        for key in weak:
+            with self.subTest(key=key):
+                out = self._start("config.settings", SECRET_KEY=key)
+                self._assert_refused(out, "SECRET_KEY")
+                if key:
+                    self.assertNotIn(key.strip(), out.stderr)
+
+    def test_strong_production_settings_start(self):
+        for env in ("production", "prod"):
+            out = self._start(ENV=env)
+            self.assertIn("BASLADI", out.stdout, out.stderr[-2000:])
+
+    def test_development_keeps_sqlite_and_default_key(self):
+        out = self._start(ENV="development", SQLALCHEMY_DATABASE_URL="", SECRET_KEY="")
+        self.assertIn("BASLADI", out.stdout, out.stderr[-2000:])
+
+
+class TestLegacyScrapingRemoved(unittest.TestCase):
+    def test_no_browser_impersonation_left(self):
+        for rel in ("config/settings.py", "services/scraper.py", "requirements.txt"):
+            with open(os.path.join(BACKEND_DIR, rel), encoding="utf-8") as fh:
+                text = fh.read().lower()
+            for trace in ("mozilla/", "user_agent", "tbm=shop", "playwright", "google shopping", "verify=false"):
+                self.assertFalse(trace in text, f"{rel}: {trace}")
 
 
 class TestRateLimits(Phase0Base):

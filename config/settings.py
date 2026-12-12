@@ -15,6 +15,22 @@ def parse_origins(raw: str, allow_wildcard: bool) -> List[str]:
     return [o for o in origins if allow_wildcard or o != "*"]
 
 
+DEFAULT_SECRET_KEY = "ONPAR_ENTERPRISE_SECRET_KEY_SUPER_SECURE_2026_CHANGE_ME"
+MIN_SECRET_KEY_LENGTH = 32
+
+
+def require_strong_secret_key(key: str) -> None:
+    """Üretimde eksik, kısa veya örnek SECRET_KEY ile başlatmayı reddeder (anahtarı hataya yazmaz)."""
+    cleaned = key.strip()
+    is_example = any(mark in cleaned.upper() for mark in ("CHANGE_ME", "DEGISTIR"))
+    if len(cleaned) < MIN_SECRET_KEY_LENGTH or is_example:
+        raise RuntimeError(
+            "ENV=production iken SECRET_KEY eksik, örnek değerde veya "
+            f"{MIN_SECRET_KEY_LENGTH} karakterden kısa; uygulama başlatılmadı. "
+            "'openssl rand -hex 32' ile üretip sunucudaki .env dosyasına yazın."
+        )
+
+
 class Settings:
     # --- PROJE VE GÜVENLİK AYARLARI ---
     PROJECT_NAME: str = "On-Par Otomotiv ERP"
@@ -34,10 +50,9 @@ class Settings:
     ENVIRONMENT: str = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
     IS_PRODUCTION: bool = ENVIRONMENT in ("production", "prod")
 
-    SECRET_KEY: str = os.getenv(
-        "SECRET_KEY",
-        "ONPAR_ENTERPRISE_SECRET_KEY_SUPER_SECURE_2026_CHANGE_ME",
-    )
+    SECRET_KEY: str = os.getenv("SECRET_KEY", DEFAULT_SECRET_KEY)
+    if IS_PRODUCTION:
+        require_strong_secret_key(SECRET_KEY)
     ALGORITHM: str = os.getenv("ALGORITHM", "HS256")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(
         os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", str(60 * 24))
@@ -115,47 +130,14 @@ class Settings:
     # --- DRY-RUN (TEST) VE İZLEME (OBSERVABILITY) AYARLARI ---
     # True iken veritabanına hiçbir yazma/güncelleme yapılmaz; sadece log ve iz üretilir
     AGENT_DRY_RUN: bool = os.getenv("AGENT_DRY_RUN", "false").lower() in ("true", "1", "yes")
-    AGENT_SAVE_TRACES: bool = os.getenv("AGENT_SAVE_TRACES", "true").lower() in ("true", "1", "yes")
     AGENT_TRACES_DIR: str = os.getenv("AGENT_TRACES_DIR", "logs/agent_traces")
     AGENT_LOG_FILE: str = os.getenv("AGENT_LOG_FILE", "logs/pricing_agent.log")
 
-    # --- KAZIMA (SCRAPER) AYARLARI ---
-    SCRAPER_HEADLESS: bool = os.getenv("SCRAPER_HEADLESS", "true").lower() in ("true", "1", "yes")
-    SCRAPER_TIMEOUT_SECONDS: int = int(os.getenv("SCRAPER_TIMEOUT_SECONDS", "30"))
-    
-    # Kibar kazıma (Polite scraping) gecikme aralığı (saniye cinsinden dinamik jitter)
-    SCRAPER_MIN_DELAY_SECONDS: float = float(os.getenv("SCRAPER_MIN_DELAY_SECONDS", "1.5"))
-    SCRAPER_MAX_DELAY_SECONDS: float = float(os.getenv("SCRAPER_MAX_DELAY_SECONDS", "3.5"))
-
-    # User-Agent rotasyonu için modern tarayıcı kimlik havuzu
-    SCRAPER_USER_AGENTS: List[str] = [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.4; rv:125.0) Gecko/20100101 Firefox/125.0",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15",
-    ]
-    SCRAPER_USER_AGENT: str = os.getenv(
-        "SCRAPER_USER_AGENT",
-        SCRAPER_USER_AGENTS[0]
-    )
-
     # Telegram Yaşam Döngüsü Bildirimleri
     TELEGRAM_NOTIFY_PER_PRODUCT: bool = os.getenv("TELEGRAM_NOTIFY_PER_PRODUCT", "false").lower() in ("true", "1", "yes")
-    # Taranacak varsayılan B2B / Otomotiv yedek parça arama kaynakları (Google Shopping Öncelikli)
-    DEFAULT_SEARCH_TEMPLATES: List[dict] = [
-        {
-            "name": "GoogleShopping",
-            "search_url": "https://www.google.com/search?q={query}&tbm=shop",
-            "selector": "div.sh-dgr__content, div.sh-np__click-target, div.xcIrte, div.KZmu8e, [data-docid]"
-        }
-    ]
 
-    # 3 katmanlı fiyat ajanı (Türk siteleri + Gemini Grounding + ddgs). Eski Google Shopping
-    # (Playwright) yolu yalnız PRICE_AGENT_LEGACY_GOOGLE=true ise yedek olarak denenir.
+    # Yasal uyumlu fiyat ajanı (services/market_price_agent.py). false ise fiyat araştırması yapılmaz.
     PRICE_AGENT_MULTI_TIER: bool = os.getenv("PRICE_AGENT_MULTI_TIER", "true").lower() in ("true", "1", "yes")
-    PRICE_AGENT_LEGACY_GOOGLE: bool = os.getenv("PRICE_AGENT_LEGACY_GOOGLE", "false").lower() in ("true", "1", "yes")
 
     # --- ZAMANLAYICI (SCHEDULER - CRON) AYARLARI ---
     # Günde 2 kez çalışma saati (Örn: Sabah 09:00 ve Öğleden sonra 15:00)

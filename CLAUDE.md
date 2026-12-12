@@ -49,6 +49,9 @@ Alembic yok. Yeni sütun → `models.py` + `main.py::ensure_database_schema_colu
 ## Güvenlik (Faz 0)
 
 - Sunucu `.env`: `ENV=production` (docs/redoc/openapi kapanır), `ALLOWED_ORIGINS=https://...` (virgüllü; üretimde `*` yok sayılır).
+- Üretimde başlatma reddi: `SQLALCHEMY_DATABASE_URL` eksik/SQLite (`database.py`) veya `SECRET_KEY` örnek/32 karakterden kısa (`config/settings.py`). Şablon: `.env.example`.
+- 5432 ve 5050 yalnız `127.0.0.1`'e bağlı; pgAdmin için `PGADMIN_BIND_IP` (Tailscale IP). API veritabanına `veritabani:5432` ile bağlanır.
+- Yedek/geri yükleme: `scripts/backup_db.sh`, `scripts/restore_db.sh`, belge `scripts/README.md`.
 - `/register` yalnız Patron/Yönetici token'ı ile; boş veritabanında ilk patron `ADMIN_MASTER_KEY` ile açılır.
 - Yeni Gemini/AI ucu → `services/rate_limiter.py` (`ai_limiter` / `bulk_scan_limiter`). Yeni `UploadFile` ucu → `services/upload_security.py::read_validated_upload`.
 - İndirim yazan her uç `enforce_discount_policy` / `enforce_collection_discount` çağırır.

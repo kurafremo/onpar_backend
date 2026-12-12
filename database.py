@@ -3,10 +3,20 @@ from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
+from config.settings import settings
+
 load_dotenv()
 
 # Güvenlik: Canlı veritabanı adresi kesinlikle .env ortam değişkeninden okunur (kod içinde şifre tutulmaz).
 SQLALCHEMY_DATABASE_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "").strip()
+
+if settings.IS_PRODUCTION and (
+    not SQLALCHEMY_DATABASE_URL or SQLALCHEMY_DATABASE_URL.lower().startswith("sqlite")
+):
+    raise RuntimeError(
+        "ENV=production iken SQLALCHEMY_DATABASE_URL eksik veya SQLite gösteriyor; uygulama başlatılmadı. "
+        "Sunucudaki .env dosyasına PostgreSQL adresini yazın."
+    )
 
 if not SQLALCHEMY_DATABASE_URL:
     # Sadece yerel izole testler için güvenli SQLite yedeği
