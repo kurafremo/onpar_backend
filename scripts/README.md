@@ -23,22 +23,10 @@ ls -lh ~/onpar_yedekler
 - 14 günden eski yedekler, yalnız yeni yedek başarıyla alındıktan sonra silinir.
 - İsteğe bağlı ortam değişkenleri: `BACKUP_DIR`, `RETENTION_DAYS`, `DB_CONTAINER`, `ENV_FILE`.
 
-## 3. Her gece 03:00 (crontab)
+## 3. Akşam kapanış yedeğiyle ilişkisi
 
-```bash
-mkdir -p ~/onpar_yedekler
-timedatectl | grep "Time zone"     # Europe/Istanbul değilse: sudo timedatectl set-timezone Europe/Istanbul
-pwd                                # aşağıdaki PROJE_YOLU yerine bu çıktıyı yazın
-crontab -e
-```
-
-Açılan dosyanın sonuna tek satır:
-
-```cron
-0 3 * * * /bin/bash PROJE_YOLU/scripts/backup_db.sh >> $HOME/onpar_yedekler/yedek.log 2>&1
-```
-
-Ertesi gün kontrol: `tail ~/onpar_yedekler/yedek.log`
+Sunucudaki `root` cron'u (akşam kapanış/yedekleme) aynen çalışmaya devam eder. Bu betikler yalnız elle,
+gerektiğinde çalıştırılır; crontab'a eklenmez ve root yedeklerinin klasörüne dokunmaz.
 
 Yedekler aynı sunucuda durur; disk arızasına karşı düzenli olarak başka bir makineye kopyalayın.
 

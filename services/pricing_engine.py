@@ -759,7 +759,7 @@ class PricingAgentEngine:
     ) -> AgentRunSummary:
         """
         Tam bir otonom tarama döngüsünü yürütür:
-        1. Google Shopping (&tbm=shop) üzerinden satıcı tekliflerini toplar.
+        1. Yasal uyumlu fiyat ajanı (market_price_agent) ile satıcı tekliflerini toplar.
         2. Ortanca (Median) konsensüs fiyatını hesaplar.
         3. Strict Brand Matching (Katalog marka doğrulaması) uygular.
         4. Zero-Touch Onay Politikası ile veritabanı güvenliğini sağlar (part.buy_price asla doğrudan ezilmez).

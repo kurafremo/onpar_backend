@@ -4,7 +4,7 @@ services:
   veritabani:
     image: postgres:17
     container_name: toros_postgres
-    restart: always
+    restart: unless-stopped
     environment:
       POSTGRES_USER: onpar_user
       POSTGRES_PASSWORD: onpar_password
@@ -18,7 +18,7 @@ services:
   api:
     build: .
     container_name: toros_fastapi
-    restart: always
+    restart: unless-stopped
     env_file:
       - .env
     ports:
@@ -31,7 +31,7 @@ services:
   pgadmin:
     image: dpage/pgadmin4:latest
     container_name: toros_pgadmin
-    restart: always
+    restart: unless-stopped
     environment:
       PGADMIN_DEFAULT_EMAIL: admin@toros.com
       PGADMIN_DEFAULT_PASSWORD: admin_password

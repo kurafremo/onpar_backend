@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Günlük PostgreSQL yedeği: pg_dump -Fc, isteğe bağlı AES-256 şifreleme, 14 gün saklama.
-# Kullanım ve crontab satırı: scripts/README.md
+# İsteğe bağlı elle PostgreSQL yedeği: pg_dump -Fc, isteğe bağlı AES-256 şifreleme, 14 gün saklama.
+# Sunucudaki root akşam yedeğinden bağımsızdır; yalnız kendi klasöründeki dosyaları temizler.
+# Kullanım: scripts/README.md
 set -euo pipefail
 umask 077
 
@@ -13,7 +14,7 @@ RETENTION_DAYS="${RETENTION_DAYS:-14}"
 log() { echo "$(date '+%F %T') $*"; }
 die() { log "HATA: $*" >&2; exit 1; }
 
-# cron ortamında .env yüklü değildir; yalnız bu anahtar okunur (dosya kabukta çalıştırılmaz).
+# Kabukta .env yüklü değildir; yalnız bu anahtar okunur (dosya kabukta çalıştırılmaz).
 if [ -z "${BACKUP_PASSPHRASE:-}" ] && [ -f "$ENV_FILE" ]; then
   BACKUP_PASSPHRASE="$(sed -n 's/^BACKUP_PASSPHRASE=//p' "$ENV_FILE" | tail -n 1 | tr -d "\r\"'")"
 fi

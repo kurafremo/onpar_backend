@@ -247,13 +247,24 @@ class TestRateLimits(Phase0Base):
         return self.client.post(path, data={"username": user, "password": "x"}, headers={"CF-Connecting-IP": ip})
 
     def test_login_limited_per_ip_across_usernames_and_paths(self):
-        paths = ("/login", "/login/", "/api/login", "/api/login/", "/login")
+        paths = ("/login", "/login/", "/api/login", "/api/login/", "/login") * 2
         for i, path in enumerate(paths):
             self.assertEqual(self._login("203.0.113.5", path, f"kisi{i}").status_code, 400)
         r = self._login("203.0.113.5", user="baska")
         self.assertEqual(r.status_code, 429)
         self.assertIn("saniye sonra tekrar deneyin", r.json()["detail"])
         self.assertEqual(self._login("203.0.113.6").status_code, 400)
+
+    def test_successful_logins_do_not_lock_shared_shop_ip(self):
+        ip = {"CF-Connecting-IP": "203.0.113.7"}
+        for i in range(9):
+            self.assertEqual(self._login("203.0.113.7", user=f"yanlis{i}").status_code, 400)
+        for _ in range(12):
+            r = self.client.post("/api/login", data={"username": "satis1", "password": "Sifre123"}, headers=ip)
+            self.assertEqual(r.status_code, 200, r.text)
+        # Başarılı girişler önceki hatalı denemeleri silmez
+        self.assertEqual(self._login("203.0.113.7", user="yanlis9").status_code, 400)
+        self.assertEqual(self._login("203.0.113.7", user="yanlis10").status_code, 429)
 
     def test_window_expires(self):
         limiter = rate_limiter.SlidingWindowLimiter(1, 60, "deneme")

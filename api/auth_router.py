@@ -170,6 +170,7 @@ def login(
     db: Session = Depends(get_db),
 ):
     ip = get_client_ip(request)
+    # Eşzamanlı denemeler sınırı aşamasın diye baştan sayılır, başarılı girişte geri alınır.
     login_limiter.hit(ip)
     uname_key = (form_data.username or "").strip().lower()
     rate_key = f"{ip}:{uname_key}"
@@ -216,6 +217,7 @@ def login(
     if not user.is_active:
         raise HTTPException(status_code=400, detail="Hesabiniz askiya alinmis.")
 
+    login_limiter.release(ip)
     if rate_key in FAILED_LOGIN_ATTEMPTS:
         del FAILED_LOGIN_ATTEMPTS[rate_key]
 

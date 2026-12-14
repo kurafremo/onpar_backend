@@ -43,12 +43,21 @@ class SlidingWindowLimiter:
             headers={"Retry-After": str(wait)},
         )
 
+    def release(self, key: str) -> None:
+        """Son sayılan çağrıyı geri alır (ör. başarılı giriş, başarısız deneme sayılmasın)."""
+        with self._lock:
+            calls = self._calls.get(key)
+            if calls:
+                calls.pop()
+
     def reset(self) -> None:
         with self._lock:
             self._calls.clear()
 
 
-login_limiter = SlidingWindowLimiter(5, 60, "giriş denemesi")
+# Yalnız başarısız denemeler sayılır; dükkândaki cihazlar aynı modem IP'sini paylaştığı için IP sınırı
+# hesap başına sınırdan (auth_router: 5 hatalı deneme / 5 dk) yüksektir.
+login_limiter = SlidingWindowLimiter(10, 60, "hatalı giriş denemesi")
 password_limiter = SlidingWindowLimiter(5, 60, "şifre değiştirme denemesi")
 ai_limiter = SlidingWindowLimiter(20, 60, "yapay zeka sorgusu")
 bulk_scan_limiter = SlidingWindowLimiter(5, 3600, "toplu fiyat taraması")
