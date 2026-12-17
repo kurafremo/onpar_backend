@@ -1,2 +1,7 @@
 .env
+.venv/
+*.deb
+*.bak
 __pycache__/
+
+logs/
