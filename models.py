@@ -359,7 +359,7 @@ class PriceHistory(Base):
     field = Column(String(40), nullable=False)                       # buy_price | sell_price | market_reference_price
     old_price = Column(Numeric(10, 2), nullable=True)
     new_price = Column(Numeric(10, 2), nullable=True)
-    source = Column(String(30), nullable=False, default="PRICE_AGENT")  # PRICE_AGENT | MANUAL | INVOICE | REVERT
+    source = Column(String(30), nullable=False, default="PRICE_AGENT")  # PRICE_AGENT | MANUAL | INVOICE | SALE_QUEUE | REVERT
     approval_id = Column(Integer, ForeignKey("pending_price_approvals.id", ondelete="SET NULL"), nullable=True, index=True)
     batch_id = Column(String(40), nullable=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
@@ -930,14 +930,14 @@ class SalePriceUpdateQueue(Base):
     id = Column(Integer, primary_key=True, index=True)
     spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="CASCADE"), nullable=False, index=True)
     source = Column(String(20), nullable=False, default="INVOICE")   # INVOICE | MANUAL
-    reason = Column(String(20), nullable=False, default="COST_CHANGE")  # COST_CHANGE | NEW_PRODUCT
+    reason = Column(String(20), nullable=False, default="COST_CHANGE")  # COST_CHANGE | NEW_PRODUCT | MANUAL
     invoice_id = Column(Integer, ForeignKey("purchase_invoices.id", ondelete="SET NULL"), nullable=True, index=True)
     old_buy_price = Column(Numeric(10, 2), nullable=True)
     new_buy_price = Column(Numeric(10, 2), nullable=True)
     avg_purchase_cost = Column(Numeric(10, 2), nullable=True)
     current_sell_price = Column(Numeric(10, 2), nullable=True)
-    suggested_sell_price = Column(Numeric(10, 2), nullable=True)     # Faz 3 doldurur
-    applied_sell_price = Column(Numeric(10, 2), nullable=True)       # Faz 3 doldurur
+    suggested_sell_price = Column(Numeric(10, 2), nullable=True)     # Onay anındaki öneri
+    applied_sell_price = Column(Numeric(10, 2), nullable=True)       # Kullanıcının onayladığı fiyat
     status = Column(String(20), nullable=False, default="PENDING")
     created_at = Column(DateTime(timezone=True), nullable=False, default=get_utc_now)
     reviewed_at = Column(DateTime(timezone=True), nullable=True)

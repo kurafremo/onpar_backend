@@ -17,7 +17,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Dict, Iterable, List, Optional
+from statistics import median
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy import String, cast, select
 from sqlalchemy.exc import IntegrityError
@@ -29,6 +30,10 @@ from services.web_evidence import BLOCK_COOLDOWN_SEC, host_of
 
 AGENT_PRICING = "PRICING"
 AGENT_INVOICE = "INVOICE_PARSER"
+AGENT_SALE_PRICE = "SALE_PRICE_SUGGESTION"
+SALE_PRICE_SOURCE = "SALE_QUEUE"  # price_history.source
+MIN_CATEGORY_SAMPLES = 10
+CATEGORY_SAMPLE_WINDOW = 200
 MAX_FEW_SHOT = 3
 DEFAULT_SCORE = 50.0
 
@@ -311,3 +316,85 @@ def recent_invoice_corrections(db: Session, supplier_id: Optional[int], limit: i
         if len(examples) >= min(limit, MAX_FEW_SHOT):
             break
     return examples
+
+
+# ---------------------------------------------------------------------------
+# Satış fiyatı marj eğilimi (SALE_PRICE_SUGGESTION)
+# ---------------------------------------------------------------------------
+@dataclass
+class SalePriceDecision:
+    """Kullanıcının bir satış fiyatı önerisi hakkındaki kararı. Kuyruktan çıkarmada sale_price None'dır."""
+    part: models.SparePart
+    old_buy_price: Any
+    new_buy_price: Any
+    suggested_price: Optional[Decimal]
+    suggestion_mode: Optional[str]
+    base_cost: str  # LAST | AVG
+    unit_cost: Optional[Decimal]  # satış fiyatıyla aynı KDV esasında
+    sale_price: Optional[Decimal] = None
+    margin_percent: Optional[Decimal] = None
+    history_id: Optional[int] = None  # price_history; geri alınırsa örnek sayılmaz
+
+
+def record_sale_price_decisions(db: Session, decisions: List[SalePriceDecision], user_id: Optional[int]) -> None:
+    """Her ürün için bir agent_feedback_logs satırı yazar."""
+    now = _now()
+
+    def text(value: Any) -> Optional[str]:
+        return None if value is None else str(to_decimal(value))
+
+    for d in decisions:
+        applied = d.sale_price is not None
+        if applied and d.sale_price <= 0:
+            raise ValueError("0 TL satış fiyatı onay olarak kaydedilemez.")
+        corrected = applied and d.suggested_price is not None and to_decimal(d.suggested_price) != to_decimal(d.sale_price)
+        db.add(models.AgentFeedbackLog(
+            agent_name=AGENT_SALE_PRICE,
+            input_ref=str(d.part.id),
+            category=d.part.category,
+            raw_ai_output={
+                "old_buy_price": text(d.old_buy_price),
+                "new_buy_price": text(d.new_buy_price),
+                "suggested_sale_price": text(d.suggested_price),
+                "suggestion_mode": d.suggestion_mode,
+                "base_cost": d.base_cost,
+                "unit_cost": text(d.unit_cost),
+            },
+            user_final_output={
+                "action": "APPLY" if applied else "DISMISS",
+                "sale_price": text(d.sale_price),
+                "margin_percent": text(d.margin_percent),
+                "price_history_id": d.history_id,
+            },
+            was_corrected=corrected,
+            decision="REJECTED" if not applied else ("CORRECTED" if corrected else "APPROVED"),
+            created_by_user_id=user_id,
+            created_at=now,
+        ))
+    db.flush()
+
+
+def category_margins(db: Session, categories: Iterable[Optional[str]]) -> Dict[str, Tuple[Optional[Decimal], int]]:
+    """{kategori: (medyan kâr marjı % veya None, onaylı kayıt sayısı)}.
+
+    Medyan yalnız MIN_CATEGORY_SAMPLES kayıttan sonra döner. Kuyruktan çıkarılanlar ve sonradan geri alınan
+    fiyatlar sayılmaz; kategori başına son CATEGORY_SAMPLE_WINDOW kayıt kullanılır.
+    """
+    log = models.AgentFeedbackLog
+    reverted = set(db.execute(select(models.PriceHistory.id).where(
+        models.PriceHistory.source == SALE_PRICE_SOURCE, models.PriceHistory.reverted_at.is_not(None)
+    )).scalars())
+    out: Dict[str, Tuple[Optional[Decimal], int]] = {}
+    for category in sorted({c for c in categories if c}):
+        rows = (
+            db.query(log.user_final_output)
+            .filter(log.agent_name == AGENT_SALE_PRICE, log.category == category, log.decision.in_(("APPROVED", "CORRECTED")))
+            .order_by(log.id.desc()).limit(CATEGORY_SAMPLE_WINDOW).all()
+        )
+        margins = [
+            Decimal(final["margin_percent"]) for (final,) in rows
+            if final and final.get("margin_percent") is not None and final.get("price_history_id") not in reverted
+        ]
+        enough = len(margins) >= MIN_CATEGORY_SAMPLES
+        out[category] = (to_decimal(median(margins)) if enough else None, len(margins))
+    return out

@@ -46,6 +46,7 @@ from api.executive_router import executive_router
 from api.parts_router import parts_router
 from api.pricing_router import pricing_router
 from api.purchase_invoices_router import purchase_invoices_router
+from api.sale_price_queue_router import sale_price_queue_router
 from api.sales_router import sales_router
 from api.suppliers_router import suppliers_router
 from api.system_router import system_router
@@ -259,6 +260,7 @@ app.include_router(suppliers_router)
 app.include_router(cash_router)
 app.include_router(pricing_router)
 app.include_router(purchase_invoices_router)
+app.include_router(sale_price_queue_router)
 app.include_router(toros_router)
 app.include_router(ai_router)
 app.include_router(executive_router)
