@@ -411,6 +411,26 @@ class DomainReliability(Base):
     last_checked_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class VerifiedBarcodeCache(Base):
+    """Kullanıcının ürün kaydederken onayladığı barkod eşleşmeleri. Onaylanmamış aday buraya YAZILMAZ."""
+    __tablename__ = "verified_barcode_cache"
+
+    id = Column(Integer, primary_key=True, index=True)
+    barcode = Column(String(50), unique=True, index=True, nullable=False)
+    part_name = Column(String(200), nullable=False)
+    brand = Column(String(100), nullable=True)
+    manufacturer_code = Column(String(100), nullable=True)
+    oem_codes = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)            # ["7701208265", ...]
+    category = Column(String(100), nullable=True)
+    compatible_vehicles = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)  # ["Renault Clio 4", ...]
+    source_label = Column(String(200), nullable=True)
+    source_url = Column(Text, nullable=True)
+    verified_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    hit_count = Column(Integer, nullable=False, default=0)
+    verified_at = Column(DateTime(timezone=True), nullable=False, default=get_utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=get_utc_now)
+
+
 class OpportunityProduct(Base):
     __tablename__ = "opportunity_products"
 

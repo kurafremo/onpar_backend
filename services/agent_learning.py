@@ -20,21 +20,24 @@ from decimal import Decimal
 from statistics import median
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import String, cast, select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import models
 from models import to_decimal
-from services.web_evidence import BLOCK_COOLDOWN_SEC, host_of
+from services.part_resolver import looks_like_ean
+from services.web_evidence import BLOCK_COOLDOWN_SEC, canonical_code, host_of
 
 AGENT_PRICING = "PRICING"
 AGENT_INVOICE = "INVOICE_PARSER"
 AGENT_SALE_PRICE = "SALE_PRICE_SUGGESTION"
+AGENT_BARCODE = "BARCODE_OEM"
 SALE_PRICE_SOURCE = "SALE_QUEUE"  # price_history.source
 MIN_CATEGORY_SAMPLES = 10
 CATEGORY_SAMPLE_WINDOW = 200
 MAX_FEW_SHOT = 3
+MAX_BARCODE_EXAMPLES = 2
 DEFAULT_SCORE = 50.0
 
 # Bir taramada domain başına tek sonuç yazılır.
@@ -398,3 +401,178 @@ def category_margins(db: Session, categories: Iterable[Optional[str]]) -> Dict[s
         enough = len(margins) >= MIN_CATEGORY_SAMPLES
         out[category] = (to_decimal(median(margins)) if enough else None, len(margins))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Barkod / OEM çözümleyici hafızası (BARCODE_OEM)
+# ---------------------------------------------------------------------------
+def _clip(value: Any, limit: int) -> Optional[str]:
+    text = re.sub(r"\s+", " ", str(value)).strip() if isinstance(value, (str, int, float)) else ""
+    return None if text.casefold() in ("", "null", "none", "belirtilmemiş") else text[:limit]
+
+
+def _clip_list(value: Any, item_limit: int, max_items: int = 20) -> List[str]:
+    items = re.split(r"[,;]", value) if isinstance(value, str) else (value if isinstance(value, (list, tuple)) else [])
+    return [t for t in (_clip(v, item_limit) for v in items[:max_items]) if t]
+
+
+def _fold(text: Any) -> str:
+    """Türkçe i/ı ayrımına takılmayan karşılaştırma metni."""
+    return re.sub(r"\s+", " ", re.sub("[İIı]", "i", str(text or "")).lower()).strip()
+
+
+def _public_url(url: Any) -> Optional[str]:
+    """Kalıcı kaynak adresi: sorgu dizesi (token olabilir) ve arama yönlendirme adresleri saklanmaz."""
+    text = str(url or "").strip()
+    if not text.startswith(("http://", "https://")) or normalize_domain(text) is None:
+        return None
+    return re.split(r"[?#]", text)[0][:1000]
+
+
+def clean_barcode_candidate(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """İstemciden dönen ham adayı bilinen alanlara indirger."""
+    if not raw:
+        return None
+    score = raw.get("confidence_score")
+    return {
+        "confidence_score": int(score) if isinstance(score, (int, float)) and 0 <= score <= 100 else None,
+        "source_label": _clip(raw.get("source_label"), 200),
+        "source_url": _public_url(raw.get("source_url")),
+        "part_name": _clip(raw.get("part_name"), 200),
+        "brand": _clip(raw.get("brand"), 100),
+        "manufacturer_code": _clip(raw.get("manufacturer_code"), 100),
+        "oem_codes": _clip_list(raw.get("oem_codes"), 100),
+        "category": _clip(raw.get("category"), 100),
+        "compatible_vehicles": _clip_list(raw.get("compatible_vehicles"), 100, 40),
+    }
+
+
+def _barcode_corrections(candidate: Dict[str, Any], final: Dict[str, Any]) -> List[str]:
+    """Kullanıcının adaydan farklı kaydettiği alanlar. Adayın listesindeki başka bir kodu seçmek düzeltme değildir."""
+    fields = [f for f in ("part_name", "brand", "category") if _fold(candidate[f]) != _fold(final[f])]
+    codes = {canonical_code(c) for c in (*candidate["oem_codes"], candidate["manufacturer_code"]) if c}
+    oem = canonical_code(final["oem_code"])
+    if (oem and oem not in codes) or (not oem and candidate["oem_codes"]):
+        fields.append("oem_code")
+
+    def vehicles(d: Dict[str, Any]) -> str:
+        return re.sub(r"[\s,;]+", " ", _fold(" ".join(d["compatible_vehicles"]))).strip()
+
+    if vehicles(candidate) != vehicles(final):
+        fields.append("compatible_vehicles")
+    return fields
+
+
+def _remember_barcode(
+    db: Session, barcode: str, candidate: Dict[str, Any], final: Dict[str, Any], corrected: List[str],
+    user_id: Optional[int], now: datetime,
+) -> None:
+    table = models.VerifiedBarcodeCache
+    codes = [] if "oem_code" in corrected else list(candidate["oem_codes"])
+    ordered: Dict[str, str] = {}
+    for code in ([final["oem_code"]] if final["oem_code"] else []) + codes:
+        is_barcode = canonical_code(code) == canonical_code(barcode) and looks_like_ean(barcode)
+        if canonical_code(code) and not is_barcode:  # barkod OEM değildir
+            ordered.setdefault(canonical_code(code), code)
+    values = {
+        "part_name": final["part_name"],
+        "brand": final["brand"],
+        # Marka değiştiyse adayın üretici kodu başka ürüne aittir.
+        "manufacturer_code": None if "brand" in corrected else candidate["manufacturer_code"],
+        "oem_codes": list(ordered.values()),
+        "category": final["category"],
+        "compatible_vehicles": final["compatible_vehicles"],
+        "source_label": candidate["source_label"],
+        "source_url": candidate["source_url"],
+        "verified_by_user_id": user_id,
+        "verified_at": now,
+        "updated_at": now,
+    }
+    query = db.query(table).filter(func.lower(table.barcode) == barcode.lower()).with_for_update()
+    row = query.first()
+    if row is None:
+        try:
+            with db.begin_nested():
+                db.add(table(barcode=barcode, hit_count=0, **values))
+            return
+        except IntegrityError:  # aynı anda başka işlem ekledi
+            row = query.one()
+    for key, value in values.items():
+        setattr(row, key, value)
+
+
+def record_barcode_decision(
+    db: Session,
+    part: models.SparePart,
+    selected_rank: Optional[int],
+    candidate: Optional[Dict[str, Any]],
+    resolved_code: Optional[str],
+    user_id: Optional[int],
+    client_corrected: Optional[bool] = None,
+) -> None:
+    """Kaydedilen ürün için BARCODE_OEM günlüğü yazar; seçilmiş aday varsa son formu onaylı önbelleğe alır.
+
+    selected_rank None ise adaylar kullanılmamıştır: REJECTED yazılır, önbelleğe dokunulmaz.
+    """
+    now = _now()
+    ai = clean_barcode_candidate(candidate)
+    final = {
+        "part_name": _clip(part.name, 200),
+        "brand": _clip(part.brand, 100),
+        "oem_code": _clip(part.oem_code, 100),
+        "category": _clip(part.category, 100),
+        "compatible_vehicles": _clip_list(part.compatible_vehicles, 100, 40),
+    }
+    chosen = selected_rank is not None
+    corrected = _barcode_corrections(ai, final) if chosen and ai else []
+    was_corrected = bool(corrected) if ai else chosen and bool(client_corrected)
+    error_type = None
+    if not chosen:
+        error_type = "WRONG_MATCH"
+    elif corrected:
+        filled_only = all(not (ai["oem_codes"] if f == "oem_code" else ai[f]) for f in corrected)
+        error_type = "MISSING_FIELD" if filled_only else "WRONG_FIELD"
+    code = _clip(resolved_code, 100) or _clip(part.barcode, 100)
+    db.add(models.AgentFeedbackLog(
+        agent_name=AGENT_BARCODE,
+        input_ref=code,
+        category=final["category"] or (ai or {}).get("category"),
+        source_domain=normalize_domain((ai or {}).get("source_url")),
+        raw_ai_output=ai,
+        user_final_output={**final, "spare_part_id": part.id, "corrected_fields": corrected},
+        selected_rank=selected_rank,
+        was_corrected=was_corrected,
+        decision="REJECTED" if not chosen else ("CORRECTED" if was_corrected else "APPROVED"),
+        error_type=error_type,
+        created_by_user_id=user_id,
+        created_at=now,
+    ))
+    # Aday başka bir kod için üretildiyse kaydedilen barkodla eşleşmesi doğrulanmış sayılmaz.
+    if chosen and part.barcode and canonical_code(code) == canonical_code(part.barcode):
+        empty = {"manufacturer_code": None, "oem_codes": [], "source_label": None, "source_url": None}
+        _remember_barcode(db, part.barcode.strip(), ai or empty, final, corrected, user_id, now)
+    db.flush()
+
+
+def recent_barcode_examples(db: Session, text: str, limit: int = MAX_BARCODE_EXAMPLES) -> List[Dict[str, Any]]:
+    """Metinde (arama sonuçları + ipucu) markası veya kategorisi geçen son onaylı kayıtlar; en fazla 2.
+
+    Yalnız yazım rehberidir: OEM/barkod/fiyat/kullanıcı bilgisi verilmez, model bunları kopyalayamaz.
+    """
+    table = models.VerifiedBarcodeCache
+    haystack = f" {re.sub(r'[^0-9a-zçğöşü]+', ' ', _fold(text))} "
+
+    def mentioned(value: Optional[str]) -> bool:
+        word = re.sub(r"[^0-9a-zçğöşü]+", " ", _fold(value)).strip()
+        return len(word) >= 3 and f" {word} " in haystack
+
+    rows = (
+        db.query(table.part_name, table.brand, table.category)
+        .order_by(table.verified_at.desc(), table.id.desc()).limit(CATEGORY_SAMPLE_WINDOW).all()
+    )
+    scored = [(mentioned(r.brand) + mentioned(r.category), r) for r in rows]
+    best = sorted((s for s in scored if s[0]), key=lambda s: -s[0])  # sıralama kararlı: eşitlikte yeni olan önce
+    return [
+        {"part_name": r.part_name[:80], "brand": r.brand, "category": r.category}
+        for _, r in best[:min(limit, MAX_BARCODE_EXAMPLES)]
+    ]

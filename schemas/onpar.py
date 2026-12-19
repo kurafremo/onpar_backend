@@ -3,7 +3,7 @@ On-Par Enterprise ERP - Core Auth, Spare Parts, Sales, Customers, Suppliers & Sy
 """
 
 from datetime import datetime
-from typing import List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -51,6 +51,17 @@ class BrandRenameRequest(BaseModel):
     new_brand: str = Field(..., min_length=1, max_length=100)
 
 
+class BarcodeSelection(BaseModel):
+    """Yeni parça kaydında çözümleyici adayı hakkındaki karar.
+
+    selected_rank None: adaylar gösterildi ama hiçbiri kullanılmadı (önbelleğe yazılmaz).
+    """
+    selected_rank: Optional[int] = Field(None, ge=1, le=5)
+    resolved_code: Optional[str] = Field(None, max_length=100)  # adayların üretildiği barkod / kod
+    candidate: Optional[Dict[str, Any]] = None                  # seçilen (veya 1. sıradaki) ham aday
+    was_corrected: Optional[bool] = None                        # aday gönderildiyse sunucu kendisi hesaplar
+
+
 class SparePartCreate(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
     barcode: Optional[str] = None
@@ -67,6 +78,7 @@ class SparePartCreate(BaseModel):
     min_stock_alert: int = Field(5, ge=0, le=100_000)
     supplier_id: Optional[int] = None
     supplier_name: Optional[str] = None
+    barcode_selection: Optional[BarcodeSelection] = None
 
 
 class SparePartResponse(BaseModel):
@@ -253,6 +265,8 @@ class DeviceTokenCreate(BaseModel):
 class SmartBarcodeRequest(BaseModel):
     barcode: str
     prompt_hint: Optional[str] = None
+    # True: yerel katalog / onaylı önbellekte sonuç olsa da web araması yapılır
+    web_search: Optional[bool] = None
 
 
 class CustomerBase(BaseModel):

@@ -71,7 +71,8 @@ class TestResolverValidation(unittest.TestCase):
             }, [{"url": "https://ornek-parca.com/urun/1", "title": "ornek-parca.com"}], "gemini")
 
         def fake_search(q):
-            return [{"url": "https://site2.com/p", "title": f"Bosch {EAN} 0986494621", "snippet": "", "engine": "ddgs"}]
+            return [{"url": "https://site2.com/p", "title": f"Bosch {EAN} 0986494621", "snippet": "OEM 7701208265, 41 06 084 81R",
+                     "engine": "ddgs"}]
 
         res = pr.resolve_part(None, EAN, api_key="k", grounding_fn=fake_grounding,
                               search_fn=fake_search, optional_search_fn=_no_search)

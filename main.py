@@ -140,7 +140,7 @@ def ensure_database_schema_columns(db_engine) -> None:
                         "ALTER TABLE sale_records ALTER COLUMN payment_method TYPE VARCHAR(50)"
                     )
                 )
-        # Faz 1.5 + Faz 2 tabloları (varsa dokunulmaz)
+        # Faz 1.5 + Faz 2 + Faz 4 tabloları (varsa dokunulmaz)
         models.Base.metadata.create_all(
             bind=db_engine,
             tables=[
@@ -150,6 +150,7 @@ def ensure_database_schema_columns(db_engine) -> None:
                 models.PurchaseInvoiceItem.__table__,
                 models.SupplierProductAlias.__table__,
                 models.SalePriceUpdateQueue.__table__,
+                models.VerifiedBarcodeCache.__table__,
             ],
             checkfirst=True,
         )
