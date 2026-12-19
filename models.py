@@ -121,6 +121,11 @@ class SparePart(Base):
     needs_manual_review = Column(Boolean, default=False, index=True)
     proposed_buy_price = Column(Numeric(10, 2), nullable=True)
 
+    # Perakende piyasa referansı (fiyat ajanı onayından). Alış maliyetinden AYRI tutulur;
+    # buy_price yalnız kullanıcı açıkça isterse değişir.
+    market_reference_price = Column(Numeric(10, 2), nullable=True)
+    market_reference_at = Column(DateTime(timezone=True), nullable=True)
+
     # Satış kayıtları bağlantısı
     sales = relationship("SaleRecord", back_populates="spare_part")
 
@@ -325,9 +330,36 @@ class PendingPriceApproval(Base):
     created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
     reviewed_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    # Kanıt alanları (Faz 1). status: PENDING | NOT_FOUND | ERROR | APPROVED | REJECTED
+    confidence_score = Column(Integer, nullable=True)                # 0-100
+    source_name = Column(String(200), nullable=True)
+    raw_matched_title = Column(Text, nullable=True)
+    vat_included = Column(Boolean, nullable=True)
+    fetched_at = Column(DateTime(timezone=True), nullable=True)
+    is_outlier = Column(Boolean, default=False, nullable=True)      # |sapma| > %50
+    match_type = Column(String(30), nullable=True)                   # EXACT | EQUIVALENT | NOT_FOUND
 
     spare_part = relationship("SparePart", back_populates="pending_approvals")
     reviewer = relationship("User")
+
+
+class PriceHistory(Base):
+    """Fiyat değişiklik defteri: her onay/geri alma bir satır; `revert` eski değeri geri yükler."""
+    __tablename__ = "price_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="CASCADE"), nullable=False, index=True)
+    field = Column(String(40), nullable=False)                       # buy_price | sell_price | market_reference_price
+    old_price = Column(Numeric(10, 2), nullable=True)
+    new_price = Column(Numeric(10, 2), nullable=True)
+    source = Column(String(30), nullable=False, default="PRICE_AGENT")  # PRICE_AGENT | MANUAL | INVOICE | REVERT
+    approval_id = Column(Integer, ForeignKey("pending_price_approvals.id", ondelete="SET NULL"), nullable=True, index=True)
+    batch_id = Column(String(40), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    note = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+    reverted_at = Column(DateTime(timezone=True), nullable=True)
+    reverted_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
 
 class OpportunityProduct(Base):

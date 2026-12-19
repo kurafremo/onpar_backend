@@ -643,7 +643,9 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.status, "SUCCESS")
         self.assertEqual(summary.errors, [])
         self.assertEqual(summary.total_scanned, 1)
-        self.assertEqual(summary.approvals_created, 1)
+        # Faz 1: bulunamayan ürün "Onaya Sunulan" sayılmaz; ayrı NOT_FOUND sayacına düşer.
+        self.assertEqual(summary.approvals_created, 0)
+        self.assertEqual(summary.not_found, 1)
         self.assertTrue(self.mock_part.needs_manual_review)
 
 

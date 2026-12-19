@@ -63,6 +63,8 @@ class AgentSchedulerManager:
             onaylar = self.last_summary.get("approvals_created", 0)
             firsatlar = self.last_summary.get("opportunities_found", 0)
             reddedilen = self.last_summary.get("validation_rejected", 0)
+            bulunamayan = self.last_summary.get("not_found", 0)
+            hatali = self.last_summary.get("error_count", 0)
             sure = self.last_summary.get("duration_seconds", 0)
             
             rapor = (
@@ -70,7 +72,9 @@ class AgentSchedulerManager:
                 f"⏱️ <i>Süre: {sure} saniye</i>\n\n"
                 f"📦 <b>İncelenen Toplam Ürün:</b> {toplam_urun}\n"
                 f"🔄 <b>{'Simüle Edilen Güncelleme' if is_dry_run else 'Fiyatı Güncellenen'}:</b> {guncellenen}\n"
-                f"📋 <b>Onaya Sunulan:</b> {onaylar}\n"
+                f"📋 <b>Onaya Sunulan (geçerli fiyatlı):</b> {onaylar}\n"
+                f"🔎 <b>Bulunamadı:</b> {bulunamayan}\n"
+                f"❌ <b>Hata:</b> {hatali}\n"
                 f"🎯 <b>Yakalanan Fırsat:</b> {firsatlar}\n"
             )
 
@@ -125,7 +129,7 @@ class AgentSchedulerManager:
                 rapor += "\n"
 
             # Eğer hiçbir değişiklik yoksa bilgilendirme metni
-            if toplam_urun > 0 and guncellenen == 0 and firsatlar == 0 and onaylar == 0:
+            if toplam_urun > 0 and guncellenen == 0 and firsatlar == 0 and onaylar == 0 and bulunamayan == 0 and hatali == 0:
                 rapor += "ℹ️ <i>Mevcut ürünlerin fiyatlarında piyasaya göre bir değişiklik tespit edilmedi. Sistem güncel.</i>\n\n"
                 
             rapor += "Ajan uyku moduna geçiyor. 💤"

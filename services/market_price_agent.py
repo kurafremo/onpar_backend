@@ -264,20 +264,54 @@ def build_query_ladder(
     mpn: Optional[str],
     brand: Optional[str],
     part_type: Optional[str],
+    *,
+    ean: Optional[str] = None,
+    part_name: Optional[str] = None,
+    vehicle: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Basamak 1–3 sorgularını üretir (boş/tekrar basamaklar atlanır)."""
+    """Arama önceliği: EAN Barkod (0) -> temiz OEM (1) -> Marka + MPN (2) -> OEM + tip (3) -> Marka + Ad + Araç (5).
+
+    Boş/tekrar basamaklar atlanır. Basamak 5 kodsuzdur; sezgisel hakem kodsuz ilanı asla EXACT saymaz,
+    yalnız LLM hakemi kabul ederse fiyat üretir (güven puanı düşük tutulur).
+    """
     b = (brand or "").strip()
     if b.lower() in ("unknown", "-"):
         b = ""
     oem_n, mpn_n = normalize_oem(oem), normalize_oem(mpn)
+    ean_n = re.sub(r"\D", "", ean or "")
     steps: List[Dict[str, Any]] = []
+    if len(ean_n) in (8, 12, 13, 14):
+        steps.append({"step": 0, "label": "EAN Barkod", "query": ean_n, "code": ean_n})
     if oem_n:
         steps.append({"step": 1, "label": "Marka + Normalize OEM", "query": f"{b} {oem_n}".strip(), "code": oem_n})
     if mpn_n and mpn_n != oem_n:
         steps.append({"step": 2, "label": "Marka + Üretici Kodu (MPN)", "query": f"{b} {mpn_n}".strip(), "code": mpn_n})
     if oem_n and part_type:
         steps.append({"step": 3, "label": "Normalize OEM + Parça Tipi", "query": f"{oem_n} {part_type}".strip(), "code": oem_n})
+    name = " ".join((part_name or "").split())
+    if b and name:
+        veh = " ".join((vehicle or "").split())[:60]
+        lead = () if b.lower() in name.lower() else (b,)
+        q = " ".join(x for x in (*lead, name, veh) if x)
+        steps.append({"step": 5, "label": "Marka + Ürün Adı + Araç", "query": q[:160], "code": None})
     return steps
+
+
+def compute_confidence(match_type: str, count: int, judge_mode: str, found_step: Optional[int]) -> int:
+    """0-100 güven puanı: eşleşme tipi + kaynak sayısı + hakem türü + bulunduğu basamak."""
+    if match_type == "EXACT":
+        score = 60 + 8 * min(int(count or 0), 5)
+        if judge_mode == "LLM":
+            score += 5
+        if found_step == 0:
+            score += 5  # barkod birebir
+        if found_step == 5:
+            score = min(score, 55)  # kodsuz ad araması
+    elif match_type == "EQUIVALENT":
+        score = min(35 + 5 * min(int(count or 0), 5), 60)
+    else:
+        return 0
+    return max(0, min(100, int(score)))
 
 
 def default_resolver(ean: str) -> Dict[str, Any]:
@@ -315,10 +349,15 @@ def heuristic_label(ctx: Dict[str, Any], cand: Dict[str, Any]) -> Tuple[str, str
     codes_text = canonical_code(" ".join(str(cand.get(k) or "") for k in ("title", "mpn", "sku")))
     oem_n, mpn_n = normalize_oem(ctx.get("oem_code")), normalize_oem(ctx.get("mpn"))
     oem_hit = bool(oem_n and len(oem_n) >= 5 and oem_n in codes_text)
+    ean_ctx = re.sub(r"\D", "", str(ctx.get("barcode") or ""))
+    ean_text = re.sub(r"\D", "", " ".join(str(cand.get(k) or "") for k in ("gtin", "title", "sku")))
+    ean_hit = bool(len(ean_ctx) >= 8 and ean_ctx in ean_text)
     mpn_hit = bool(mpn_n and len(mpn_n) >= 4 and mpn_n in codes_text)
     brand = (ctx.get("brand") or "").strip().lower()
     cand_brand = (cand.get("brand") or "").strip().lower()
     brand_hit = not brand or brand in ("unknown", "-") or brand in title.lower() or (cand_brand and cand_brand == brand)
+    if ean_hit and brand_hit:
+        return EXACT_MATCH, "EAN barkod ve marka eşleşti"
     if mpn_hit and brand_hit:
         return EXACT_MATCH, "Üretici kodu ve marka eşleşti"
     if oem_hit and brand_hit:
@@ -454,6 +493,7 @@ def _clean_offer(o: Dict[str, Any], tier: str) -> Optional[Dict[str, Any]]:
         "brand": (str(o.get("brand")).strip() or None) if o.get("brand") else None,
         "mpn": o.get("mpn"),
         "sku": o.get("sku"),
+        "gtin": o.get("gtin"),
         "price": round(price, 2),
         "url": url,
         # Kaynak adı yalnız alan adıdır (satıcı kişi adı saklanmaz)
@@ -621,7 +661,8 @@ def research_prices(
         "researched_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
 
-    if not oem and not mpn_n:
+    can_search_by_name = bool(name and brand_c)
+    if not oem and not mpn_n and not ean and not can_search_by_name:
         return {
             **base,
             "status": "NOT_FOUND",
@@ -638,9 +679,13 @@ def research_prices(
 
     ctx = {
         "part_name": name or None, "brand": brand_c or None, "oem_code": oem or None, "mpn": mpn_n or None,
-        "category": category or None, "vehicle": vehicle or None,
+        "barcode": ean or None, "category": category or None, "vehicle": vehicle or None,
     }
-    ladder = build_query_ladder(oem, mpn_n, brand_c, base_part_type(name, brand_c, category))
+    ladder = build_query_ladder(
+        oem, mpn_n, brand_c, base_part_type(name, brand_c, category),
+        ean=ean, part_name=name, vehicle=vehicle,
+    )
+    found_step: Optional[int] = None
     tiers_used: List[str] = []
     seen: set = set()
     all_cands: List[Dict[str, Any]] = []
@@ -703,7 +748,10 @@ def research_prices(
             base["query"] = step["query"]
         if exact_kept:
             base["query"] = step["query"]
+            found_step = step["step"]
             break
+        if k_equiv and found_step is None:
+            found_step = step["step"]
 
     judge_summary = {lbl: sum(1 for c in all_cands if c.get("label") == lbl) for lbl in JUDGE_LABELS}
     equiv_summary = summarize(equiv_kept) if equiv_kept else None
@@ -722,8 +770,12 @@ def research_prices(
         else:
             reason_code = REASON_JUDGE_REJECTED_ALL
             reason = f"{len(all_cands)} ilan bulundu ama tamamı yanlış araç/set olduğu için Hakem eledi"
+        if not oem and not mpn_n and reason_code == REASON_NO_LISTINGS:
+            reason_code = REASON_NO_CODES
+            reason = "OEM ve MPN boş" + (" (EAN barkoddan da çözülemedi)" if ean else "")
 
     accepted = summary["count"] if summary else 0
+    judge_mode_final = "LLM" if "LLM" in judge_modes else ("HEURISTIC" if judge_modes - {"NONE"} else "NONE")
     result = {
         **base,
         "status": "FOUND" if accepted else "NOT_FOUND",
@@ -736,7 +788,9 @@ def research_prices(
         "rejected_offer_count": len(all_cands) - accepted,
         "tiers_used": tiers_used,
         "ladder": ladder_trace,
-        "judge_mode": "LLM" if "LLM" in judge_modes else ("HEURISTIC" if judge_modes - {"NONE"} else "NONE"),
+        "judge_mode": judge_mode_final,
+        "found_step": found_step if accepted else None,
+        "confidence_score": compute_confidence(match_type, accepted, judge_mode_final, found_step) if accepted else 0,
         "judge_summary": judge_summary,
         "anchor_rejected": [
             {"source_name": o.get("source_name"), "price": o.get("price"), "url": o.get("url"), "reason": o.get("anchor_reason")}

@@ -23,6 +23,16 @@ from services.structured_logger import agent_logger, AgentStructuredAudit
 
 logger = logging.getLogger("onpar_pricing_engine")
 
+# ±%50'den büyük sapma "Yüksek Sapma" (is_outlier) sayılır; toplu onayda açık onay ister.
+OUTLIER_DEVIATION_PERCENT = 50.0
+
+
+def is_outlier_change(current_price: Any, new_price: Any) -> bool:
+    cur = float(models.to_decimal(current_price))
+    if cur <= 0.0:
+        return False
+    return abs(calculate_price_change_percent(cur, new_price)) > OUTLIER_DEVIATION_PERCENT
+
 
 def get_utc_now():
     return datetime.now(timezone.utc)
@@ -154,6 +164,11 @@ def build_market_data_from_consensus(
     median = consensus.get("median")
     if not median:
         return None
+    try:
+        if float(median) <= 0:
+            return None
+    except (TypeError, ValueError):
+        return None
     sources = consensus.get("sources") or []
     nearest = min(sources, key=lambda s: abs(float(s.get("price") or 0) - float(median))) if sources else {}
     names = sorted({str(s.get("source_name")) for s in sources if s.get("source_name")})
@@ -173,6 +188,12 @@ def build_market_data_from_consensus(
         source_count=consensus.get("source_count"),
         price_sources=sources,
         tiers_used=consensus.get("tiers_used"),
+        confidence_score=consensus.get("confidence_score"),
+        source_name=nearest.get("source_name"),
+        raw_matched_title=nearest.get("title"),
+        # Türkiye'de perakende TL ilan fiyatları KDV dahil yayımlanır (Fiyat Etiketi Yönetmeliği).
+        vat_included=True,
+        match_type=consensus.get("match_type"),
     )
 
 class PricingAgentEngine:
@@ -438,7 +459,29 @@ class PricingAgentEngine:
         new_price: float,
         change_pct: float
     ):
-        """Onay bekleyen fiyat kaydını pending_price_approvals tablosuna yazar veya günceller."""
+        """Onay bekleyen fiyat kaydını pending_price_approvals tablosuna yazar veya günceller.
+
+        new_price None / <= 0 / NaN ise kayıt ASLA 'PENDING' olmaz; NOT_FOUND'a düşer.
+        """
+        try:
+            price_ok = new_price is not None and math.isfinite(float(new_price)) and float(new_price) > 0.0
+        except (TypeError, ValueError):
+            price_ok = False
+        if not price_ok:
+            self._handle_not_found_approval(
+                db=db, part=part, source_site=market_data.source_site, source_url=market_data.source_url,
+                reason_detail="Fiyat 0 veya tanımsız",
+            )
+            return
+        evidence = {
+            "confidence_score": market_data.confidence_score,
+            "source_name": market_data.source_name,
+            "raw_matched_title": (market_data.raw_matched_title or None),
+            "vat_included": market_data.vat_included,
+            "fetched_at": get_utc_now(),
+            "is_outlier": is_outlier_change(current_price, new_price),
+            "match_type": market_data.match_type,
+        }
         existing_approval = (
             db.query(models.PendingPriceApproval)
             .filter(
@@ -459,6 +502,8 @@ class PricingAgentEngine:
             existing_approval.note = note_text
             existing_approval.raw_extracted_data = json.dumps(market_data.model_dump(), ensure_ascii=False)
             existing_approval.created_at = get_utc_now()
+            for k, v in evidence.items():
+                setattr(existing_approval, k, v)
         else:
             new_approval = models.PendingPriceApproval(
                 spare_part_id=part.id,
@@ -473,7 +518,8 @@ class PricingAgentEngine:
                 status="PENDING",
                 note=note_text,
                 raw_extracted_data=json.dumps(market_data.model_dump(), ensure_ascii=False),
-                created_at=get_utc_now()
+                created_at=get_utc_now(),
+                **evidence,
             )
             db.add(new_approval)
 
@@ -507,7 +553,8 @@ class PricingAgentEngine:
         part: models.SparePart,
         source_site: Optional[str] = "GoogleShopping",
         source_url: Optional[str] = None,
-        reason_detail: Optional[str] = None
+        reason_detail: Optional[str] = None,
+        status: str = "NOT_FOUND",
     ) -> Dict[str, Any]:
         """
         GÖREV 2: Bulunamayan veya fiyat çekilemeyen ürünleri sessizce atlamak yerine
@@ -519,9 +566,11 @@ class PricingAgentEngine:
             if part.buy_price is not None
             else 0.0
         )
-        note_text = "Fiyat Bulunamadı - Manuel İnceleme"
+        status = "ERROR" if status == "ERROR" else "NOT_FOUND"
+        base_note = "Tarama Hatası - Manuel İnceleme" if status == "ERROR" else "Fiyat Bulunamadı - Manuel İnceleme"
+        note_text = base_note
         if reason_detail:
-            note_text = f"Fiyat Bulunamadı - Manuel İnceleme ({reason_detail})"
+            note_text = f"{base_note} ({reason_detail[:300]})"
 
         effective_source = source_site or "GoogleShopping"
         result: Dict[str, Any] = {
@@ -529,8 +578,8 @@ class PricingAgentEngine:
             "oem_code": part.oem_code,
             "part_name": part.name,
             "brand": part.brand,
-            "action_taken": "NOT_FOUND",
-            "status": "NOT_FOUND",
+            "action_taken": status,
+            "status": status,
             "old_price": current_price or 0.0,
             "new_price": 0.0,
             "proposed_buy_price": None,
@@ -546,7 +595,7 @@ class PricingAgentEngine:
             db.query(models.PendingPriceApproval)
             .filter(
                 models.PendingPriceApproval.spare_part_id == part.id,
-                models.PendingPriceApproval.status.in_(["PENDING", "NOT_FOUND"])
+                models.PendingPriceApproval.status.in_(["PENDING", "NOT_FOUND", "ERROR"])
             )
             .first()
         )
@@ -555,9 +604,13 @@ class PricingAgentEngine:
             "oem_code": part.oem_code,
             "part_name": part.name,
             "brand": part.brand,
-            "status": "NOT_FOUND",
+            "status": status,
             "note": note_text
         }, ensure_ascii=False)
+        no_evidence = {
+            "confidence_score": 0, "source_name": None, "raw_matched_title": None, "vat_included": None,
+            "fetched_at": get_utc_now(), "is_outlier": False, "match_type": "NOT_FOUND",
+        }
 
         if existing_approval:
             existing_approval.current_price = current_price
@@ -565,10 +618,12 @@ class PricingAgentEngine:
             existing_approval.change_percentage = 0.0
             existing_approval.source_site = effective_source
             existing_approval.source_url = source_url
-            existing_approval.status = "NOT_FOUND"
+            existing_approval.status = status
             existing_approval.note = note_text
             existing_approval.raw_extracted_data = raw_payload
             existing_approval.created_at = get_utc_now()
+            for k, v in no_evidence.items():
+                setattr(existing_approval, k, v)
         else:
             new_approval = models.PendingPriceApproval(
                 spare_part_id=part.id,
@@ -580,22 +635,23 @@ class PricingAgentEngine:
                 change_percentage=0.0,
                 source_site=effective_source,
                 source_url=source_url,
-                status="NOT_FOUND",
+                status=status,
                 note=note_text,
                 raw_extracted_data=raw_payload,
-                created_at=get_utc_now()
+                created_at=get_utc_now(),
+                **no_evidence,
             )
             db.add(new_approval)
 
         self._log_audit(
             db=db,
-            action="PRICE_NOT_FOUND_LOGGED",
+            action="PRICE_NOT_FOUND_LOGGED" if status == "NOT_FOUND" else "PRICE_SCAN_ERROR_LOGGED",
             entity_id=part.id,
             details={
                 "oem_code": part.oem_code,
                 "brand": part.brand,
                 "current_price": current_price,
-                "status": "NOT_FOUND",
+                "status": status,
                 "note": note_text
             }
         )
@@ -776,6 +832,8 @@ class PricingAgentEngine:
             "approvals_created": 0,
             "opportunities_found": 0,
             "validation_rejected": 0,
+            "not_found": 0,
+            "error_count": 0,
             "errors": [],
             "updated_items": [],
             "opportunity_details": [],
@@ -827,7 +885,7 @@ class PricingAgentEngine:
                             source_url=None,
                             reason_detail="Hiçbir kaynak yanıt vermedi"
                         )
-                    summary_data["approvals_created"] += 1
+                    summary_data["not_found"] += 1
                     summary_data["scan_report"].append(self._scan_report_entry(db, part, research))
                     continue
 
@@ -949,7 +1007,7 @@ class PricingAgentEngine:
                             source_url=last_source_url,
                             reason_detail=last_failure_reason
                         )
-                    summary_data["approvals_created"] += 1
+                    summary_data["not_found"] += 1
                 summary_data["scan_report"].append(
                     self._scan_report_entry(db, part, research, validation_note=None if processed_for_part else validation_note)
                 )
@@ -959,6 +1017,16 @@ class PricingAgentEngine:
                 logger.error(err_msg, exc_info=True)
                 AgentStructuredAudit.product_error(oem_code=oem, error_message=str(part_err))
                 summary_data["errors"].append(err_msg)
+                summary_data["error_count"] += 1
+                if not is_dry_run:
+                    try:
+                        db.rollback()
+                        self._handle_not_found_approval(
+                            db=db, part=part, source_site="MultiTierAgent", source_url=None,
+                            reason_detail=str(part_err)[:200], status="ERROR",
+                        )
+                    except Exception as rec_err:
+                        logger.warning(f"ERROR kaydı yazılamadı: {rec_err}")
                 try:
                     summary_data["scan_report"].append(self._scan_report_entry(db, part, research, error=str(part_err)))
                 except Exception:
@@ -967,7 +1035,9 @@ class PricingAgentEngine:
         duration = round(time.time() - start_time, 2)
         summary_msg = (
             f"{mode_badge} {policy_badge} {summary_data['total_scanned']} parça incelendi. "
-            f"{summary_data['approvals_created']} onay/inceleme kaydı oluşturuldu, "
+            f"{summary_data['approvals_created']} fiyat onaya sunuldu, "
+            f"{summary_data['not_found']} bulunamadı, "
+            f"{summary_data['error_count']} hata, "
             f"{summary_data['auto_updated']} otomatik güncellendi, "
             f"{summary_data['opportunities_found']} fırsat yakalandı, "
             f"{summary_data['validation_rejected']} hatalı/uyumsuz veri engellendi."
@@ -983,6 +1053,8 @@ class PricingAgentEngine:
             approvals_created=summary_data["approvals_created"],
             opportunities_found=summary_data["opportunities_found"],
             validation_rejected=summary_data["validation_rejected"],
+            not_found=summary_data["not_found"],
+            error_count=summary_data["error_count"],
             dry_run=is_dry_run,
             errors=summary_data["errors"],
             duration_seconds=duration,

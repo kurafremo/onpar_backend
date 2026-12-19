@@ -75,6 +75,19 @@ def ensure_database_schema_columns(db_engine) -> None:
             "customers": [
                 ("deleted_at", "TIMESTAMP WITH TIME ZONE"),
             ],
+            "spare_parts": [
+                ("market_reference_price", "NUMERIC(10, 2)"),
+                ("market_reference_at", "TIMESTAMP WITH TIME ZONE"),
+            ],
+            "pending_price_approvals": [
+                ("confidence_score", "INTEGER"),
+                ("source_name", "VARCHAR(200)"),
+                ("raw_matched_title", "TEXT"),
+                ("vat_included", "BOOLEAN"),
+                ("fetched_at", "TIMESTAMP WITH TIME ZONE"),
+                ("is_outlier", "BOOLEAN DEFAULT FALSE"),
+                ("match_type", "VARCHAR(30)"),
+            ],
             "toros_vehicles": [
                 ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("deleted_at", "TIMESTAMP WITH TIME ZONE"),

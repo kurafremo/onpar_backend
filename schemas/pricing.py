@@ -37,6 +37,12 @@ class ExtractedMarketData(BaseModel):
     source_count: Optional[int] = Field(None, description="Fiyat bulunan farklı kaynak sayısı")
     price_sources: Optional[List[Dict[str, Any]]] = Field(None, description="[{source_name,url,price,title,tier}]")
     tiers_used: Optional[List[str]] = Field(None, description="Kullanılan araştırma katmanları")
+    # Faz 1 kanıt alanları
+    confidence_score: Optional[int] = Field(None, description="0-100 güven puanı")
+    source_name: Optional[str] = Field(None, description="Medyana en yakın ilanın kaynağı (alan adı)")
+    raw_matched_title: Optional[str] = Field(None, description="Eşleşen ilanın ham başlığı")
+    vat_included: Optional[bool] = Field(None, description="Fiyat KDV dahil mi (perakende TL ilan)")
+    match_type: Optional[str] = Field(None, description="EXACT | EQUIVALENT")
 
     model_config = ConfigDict(extra="ignore")
 
@@ -89,6 +95,14 @@ class PendingApprovalResponse(BaseModel):
     source_count: Optional[int] = None
     price_sources: Optional[List[Dict[str, Any]]] = None
     tiers_used: Optional[List[str]] = None
+    # Faz 1 kanıt alanları (eski sunucu/istemcilerde null)
+    confidence_score: Optional[int] = None
+    source_name: Optional[str] = None
+    raw_matched_title: Optional[str] = None
+    vat_included: Optional[bool] = None
+    fetched_at: Optional[datetime] = None
+    is_outlier: Optional[bool] = None
+    match_type: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -148,6 +162,45 @@ class ApprovalActionRequest(BaseModel):
     note: Optional[str] = Field(None, description="Patron onay/red notu")
 
 
+class BulkApproveRequest(BaseModel):
+    """Toplu onay. Varsayılan: yalnız perakende piyasa referansı yazılır; alış/satış açıkça istenirse değişir."""
+    ids: List[int] = Field(..., min_length=1, max_length=500)
+    confirm_outliers: bool = Field(default=False, description="is_outlier=true kayıtlar için açık onay")
+    update_buy_price: bool = Field(default=False, description="Alış fiyatını piyasa fiyatıyla değiştir")
+    update_sell_price: bool = Field(default=False, description="Satış fiyatını piyasa fiyatına eşitle")
+    note: Optional[str] = None
+
+
+class BulkIdsRequest(BaseModel):
+    """Toplu reddet / sil."""
+    ids: List[int] = Field(..., min_length=1, max_length=500)
+    note: Optional[str] = None
+
+
+class ZeroPriceCleanupRequest(BaseModel):
+    """0 TL / fiyatsız açık kayıtları temizleme. confirm=false ise yalnız önizleme döner."""
+    confirm: bool = False
+    mode: str = Field(default="reject", description="'reject' (REJECTED yap) veya 'delete' (kuyruktan sil)")
+
+
+class PriceHistoryResponse(BaseModel):
+    id: int
+    spare_part_id: int
+    field: str
+    old_price: Optional[float] = None
+    new_price: Optional[float] = None
+    source: str
+    approval_id: Optional[int] = None
+    batch_id: Optional[str] = None
+    user_id: Optional[int] = None
+    note: Optional[str] = None
+    created_at: Optional[datetime] = None
+    reverted_at: Optional[datetime] = None
+    reverted_by: Optional[int] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 class OpportunityActionRequest(BaseModel):
     """
     Fırsat ürünü durum güncellemesi.
@@ -168,6 +221,8 @@ class AgentRunSummary(BaseModel):
     approvals_created: int
     opportunities_found: int
     validation_rejected: int = 0
+    not_found: int = 0
+    error_count: int = 0
     dry_run: bool = False
     errors: List[str] = []
     duration_seconds: float = 0.0
