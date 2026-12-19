@@ -303,11 +303,12 @@ class TestApprovalDeskApi(_DbBase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self._part(self.ids[0])[0], D("400.00"))
 
-    def test_single_approve_still_updates_buy_and_writes_history(self):
+    def test_single_approve_with_buy_flag_updates_buy_and_writes_history(self):
         db = self.SessionLocal()
         a1 = self._approval(db, self.ids[0], "450.00")
         db.close()
-        r = self.client.post(f"/api/pricing/pending-approvals/{a1}/action", json={"action": "APPROVE"})
+        r = self.client.post(f"/api/pricing/pending-approvals/{a1}/action",
+                             json={"action": "APPROVE", "update_buy_price": True})
         self.assertEqual(r.status_code, 200, r.text)
         buy, _sell, ref = self._part(self.ids[0])
         self.assertEqual((buy, ref), (D("450.00"), D("450.00")))

@@ -154,10 +154,16 @@ class OpportunityProductResponse(BaseModel):
 
 class ApprovalActionRequest(BaseModel):
     """
-    Patronun fiyat onay/red aksiyonu.
+    Patronun fiyat onay/red aksiyonu. Varsayılan onay yalnız perakende piyasa referansını yazar;
+    alış/satış fiyatı ancak açık işaretle değişir (toplu onay ile aynı).
     """
     action: str = Field(..., description="'APPROVE' (Onayla) veya 'REJECT' (Reddet)")
-    apply_to_sell_price: bool = Field(default=False, description="Satış fiyatına da yansıtılsın mı?")
+    update_buy_price: bool = Field(default=False, description="Alış fiyatını piyasa fiyatıyla değiştir")
+    update_sell_price: bool = Field(default=False, description="Satış fiyatını piyasa fiyatına eşitle")
+    apply_to_sell_price: bool = Field(
+        default=False,
+        description="Kâr marjını koruyarak satışı güncelle; yalnız update_buy_price ile birlikte etkilidir",
+    )
     custom_sell_price: Optional[float] = Field(None, description="Manuel belirlenen yeni satış fiyatı")
     note: Optional[str] = Field(None, description="Patron onay/red notu")
 
@@ -230,6 +236,7 @@ class AgentRunSummary(BaseModel):
     opportunity_details: List[Dict[str, Any]] = []
     validation_rejected_items: List[Dict[str, Any]] = []
     scan_report: Optional[List[Dict[str, Any]]] = None
+    reason_counts: Optional[Dict[str, int]] = None  # scan_report içindeki reason_code dağılımı
 
     model_config = ConfigDict(extra="ignore")
 

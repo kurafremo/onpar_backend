@@ -32,13 +32,22 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup
 
+from services.agent_learning import (
+    OUTCOME_BLOCKED,
+    OUTCOME_EMPTY,
+    OUTCOME_ERROR,
+    OUTCOME_LISTED,
+    OUTCOME_VALID,
+    normalize_domain,
+    order_by_reliability,
+)
 from services.web_evidence import (
     canonical_code,
+    compliant_fetch,
     ddgs_search,
     extract_jsonld_products,
     gemini_grounded_json,
     host_of,
-    http_get,
     looks_blocked,
     optional_search,
     scrub_pii,
@@ -70,6 +79,7 @@ REASON_NO_CODES = "NO_CODES"
 REASON_JUDGE_REJECTED_ALL = "JUDGE_REJECTED_ALL"
 REASON_ANCHOR_REJECTED = "ANCHOR_REJECTED"
 REASON_NO_LISTINGS = "NO_LISTINGS"
+REASON_BOT_BLOCK = "BOT_BLOCK"
 
 # Varsayılan: doğrudan arama sayfası taraması YOK (arama sayfaları çoğunlukla robots ile yasak).
 DEFAULT_SITE_TEMPLATES: List[Dict[str, str]] = []
@@ -529,14 +539,51 @@ SADECE JSON dizi döndür: [{{"url": "ilan linki", "price": 0.0, "title": "ilan 
     return offers, bool(sources)
 
 
-def _verify_pages(urls: List[str], fetch, tier: str, limit: int = 3) -> List[Dict[str, Any]]:
+class _DomainTracker:
+    """Tek araştırmada denenen domain'lerin sonucunu toplar (domain başına tek sonuç)."""
+
+    def __init__(self, fetch: Optional[Callable[[str], Tuple[int, str]]], health: Optional[Dict[str, Dict[str, Any]]]):
+        self._fetch = fetch
+        self.health = health or {}
+        self._seen: Dict[str, set] = {}
+
+    def mark(self, url: Optional[str], outcome: str) -> None:
+        domain = normalize_domain(url)
+        if domain:
+            self._seen.setdefault(domain, set()).add(outcome)
+
+    def fetch(self, url: str) -> Tuple[int, str]:
+        if self._fetch is not None:
+            status, text = self._fetch(url)
+            refused = "BLOCKED" if looks_blocked(status, text) else None
+        else:
+            res = compliant_fetch(url)
+            status, text, refused = res["status"], res["text"], res["refused"]
+        if refused in ("BLOCKED", "LOGIN_WALL"):
+            self.mark(url, OUTCOME_BLOCKED)
+        elif refused == "ERROR":
+            self.mark(url, OUTCOME_ERROR)
+        elif refused is None:
+            self.mark(url, OUTCOME_EMPTY)  # fiyat çıkarsa VALID bunu geçersiz kılar
+        # ROBOTS / CIRCUIT_OPEN / OFFLINE: istek atılmadı, deneme sayılmaz
+        return (0, "") if refused else (status, text)
+
+    def order(self, urls: List[str]) -> List[str]:
+        return order_by_reliability(urls, self.health)
+
+    def outcomes(self) -> Dict[str, str]:
+        priority = (OUTCOME_VALID, OUTCOME_BLOCKED, OUTCOME_LISTED, OUTCOME_EMPTY, OUTCOME_ERROR)
+        return {d: next(o for o in priority if o in seen) for d, seen in self._seen.items()}
+
+
+def _verify_pages(urls: List[str], tracker: _DomainTracker, tier: str, limit: int = 3) -> List[Dict[str, Any]]:
     """Katman 2: robots izinli ürün sayfalarından JSON-LD fiyat doğrulaması."""
     out: List[Dict[str, Any]] = []
-    for url in list(dict.fromkeys(u for u in urls if u))[:limit]:
+    for url in tracker.order(list(dict.fromkeys(u for u in urls if u)))[:limit]:
         host = host_of(url)
         if not host or "vertexaisearch" in host or "google." in host:
             continue
-        status, html = fetch(url)
+        status, html = tracker.fetch(url)
         if status != 200 or not html:
             continue
         for p in extract_jsonld_products(html, url):
@@ -545,15 +592,17 @@ def _verify_pages(urls: List[str], fetch, tier: str, limit: int = 3) -> List[Dic
                 c["url"] = url if not str(c.get("url") or "").startswith("http") else c["url"]
                 c["source_name"] = host
                 out.append(c)
+                tracker.mark(url, OUTCOME_VALID)
     return out
 
 
-def _site_search_offers(query: str, fetch) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _site_search_offers(query: str, tracker: _DomainTracker) -> Tuple[List[Dict[str, Any]], List[str]]:
     offers, warnings = [], []
-    for site in site_templates():
+    sites = {s["search_url"]: s for s in site_templates()}
+    for site in (sites[u] for u in tracker.order(list(sites))):
         name = site.get("name") or host_of(site["search_url"])
         url = site["search_url"].replace("{q}", urllib.parse.quote_plus(query)).replace("{query}", urllib.parse.quote_plus(query))
-        status, html = fetch(url)
+        status, html = tracker.fetch(url)
         if status != 200 or not html or looks_blocked(status, html):
             warnings.append(f"{name}: erişilemedi/izin yok (HTTP {status})")
             continue
@@ -562,11 +611,13 @@ def _site_search_offers(query: str, fetch) -> Tuple[List[Dict[str, Any]], List[s
             if c:
                 c["source_name"] = name
                 offers.append(c)
+                tracker.mark(url, OUTCOME_VALID)
         for o in extract_html_offers(html, url):
             c = _clean_offer(o, "SITE_HTML")
             if c:
                 c["source_name"] = name
                 offers.append(c)
+                tracker.mark(url, OUTCOME_VALID)
     return offers, warnings
 
 
@@ -602,8 +653,13 @@ def research_prices(
     buy_price: Optional[float] = None,
     judge_fn: Optional[Callable[..., Any]] = None,
     resolver_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
+    domain_health: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Query Ladder + LLM Hakem + Alış Çapası ile fiyat araştırması (teşhis raporlu)."""
+    """Query Ladder + LLM Hakem + Alış Çapası ile fiyat araştırması (teşhis raporlu).
+
+    domain_health: agent_learning.load_domain_health çıktısı; sayfa deneme sırasını belirler.
+    Sonuçtaki `domain_outcomes`, çağıranın record_scan_outcomes ile yazması içindir.
+    """
     started = time.monotonic()
     oem = normalize_oem(oem_code)
     mpn_n = normalize_oem(mpn)
@@ -625,9 +681,10 @@ def research_prices(
         if hit and time.monotonic() - hit[0] < CACHE_TTL_SEC:
             res = dict(hit[1])
             res["cached"] = True
+            res["domain_outcomes"] = {}  # önbellek yeni deneme değildir
             return res
 
-    fetch = fetch or http_get
+    tracker = _DomainTracker(fetch, domain_health)
     g_fn = grounding_fn or gemini_grounded_json
     s_fn = search_fn or ddgs_search
     o_fn = optional_search_fn or optional_search
@@ -674,6 +731,7 @@ def research_prices(
             "raw_offer_count": 0, "rejected_offer_count": 0, "tiers_used": [], "ladder": ladder_trace,
             "judge_mode": "NONE", "judge_summary": {}, "anchor_rejected": [], "equivalent_reference": None,
             "warnings": ["Ürüne OEM veya üretici kodu ekleyin."],
+            "domain_outcomes": {},
             "duration_seconds": round(time.monotonic() - started, 2),
         }
 
@@ -703,14 +761,16 @@ def research_prices(
         _tier("GEMINI_GROUNDING")
         g_offers, grounded = _grounding_offers(key, step["query"], ctx, g_fn)
         cands += g_offers
+        for o in g_offers:
+            tracker.mark(o.get("url"), OUTCOME_LISTED)
         # Katman 2: grounding'in gösterdiği ürün sayfalarında JSON-LD doğrulaması (robots izinliyse)
-        verified = _verify_pages([o.get("url") for o in g_offers], fetch, "VERIFIED_JSONLD")
+        verified = _verify_pages([o.get("url") for o in g_offers], tracker, "VERIFIED_JSONLD")
         if verified:
             _tier("SITE_JSONLD")
             cands += verified
         if site_templates():
             _tier("SITES")
-            s_offers, s_warn = _site_search_offers(step["query"], fetch)
+            s_offers, s_warn = _site_search_offers(step["query"], tracker)
             cands += s_offers
             warnings += s_warn
         if len(cands) < 2:
@@ -719,14 +779,14 @@ def research_prices(
                 rows = s_fn(f"{step['query']} fiyat") or []
             except Exception:
                 rows = []
-            cands += _verify_pages([r.get("url") for r in rows], fetch, "DDGS_JSONLD", limit=4)
+            cands += _verify_pages([r.get("url") for r in rows], tracker, "DDGS_JSONLD", limit=4)
         if len(cands) < 2 and (os.getenv("SEARXNG_URL") or os.getenv("SERPER_API_KEY")):
             _tier("SEARX_SERPER")
             try:
                 rows = o_fn(f"{step['query']} fiyat") or []
             except Exception:
                 rows = []
-            cands += _verify_pages([r.get("url") for r in rows], fetch, "OPTIONAL_JSONLD", limit=4)
+            cands += _verify_pages([r.get("url") for r in rows], tracker, "OPTIONAL_JSONLD", limit=4)
 
         cands = _dedupe(cands, seen)
         if cands:
@@ -753,6 +813,8 @@ def research_prices(
         if k_equiv and found_step is None:
             found_step = step["step"]
 
+    domain_outcomes = tracker.outcomes()
+    blocked = sorted(d for d, o in domain_outcomes.items() if o == OUTCOME_BLOCKED)
     judge_summary = {lbl: sum(1 for c in all_cands if c.get("label") == lbl) for lbl in JUDGE_LABELS}
     equiv_summary = summarize(equiv_kept) if equiv_kept else None
     if exact_kept:
@@ -762,7 +824,9 @@ def research_prices(
         warnings.append("Birebir ilan yok; aynı OEM'li muadil marka fiyatları referans gösterildi.")
     else:
         match_type, summary = "NOT_FOUND", summarize([])
-        if not all_cands:
+        if not all_cands and blocked and len(blocked) == len(domain_outcomes):
+            reason_code, reason = REASON_BOT_BLOCK, f"Denenen siteler erişimi engelledi: {', '.join(blocked[:5])}"
+        elif not all_cands:
             reason_code, reason = REASON_NO_LISTINGS, "Güncel TL ilan bulunamadı"
         elif anchor_rejected:
             reason_code = REASON_ANCHOR_REJECTED
@@ -802,6 +866,7 @@ def research_prices(
         ][:8],
         "equivalent_reference": equiv_summary if match_type == "EXACT" else None,
         "warnings": warnings[:10],
+        "domain_outcomes": domain_outcomes,
         "duration_seconds": round(time.monotonic() - started, 2),
     }
     if accepted:

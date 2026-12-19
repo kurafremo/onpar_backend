@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Tuple
 from sqlalchemy.orm import Session
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session
 import models
 from config.settings import settings
 from schemas.pricing import ExtractedMarketData, AgentRunSummary
+from services.agent_learning import load_domain_health, record_scan_outcomes
 from services.scraper import scraper
 from services.llm_extractor import llm_extractor, check_brand_compatibility
 from services.notification_service import send_b2b_push_notification, send_telegram_message
@@ -555,6 +557,7 @@ class PricingAgentEngine:
         source_url: Optional[str] = None,
         reason_detail: Optional[str] = None,
         status: str = "NOT_FOUND",
+        reason_code: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         GÖREV 2: Bulunamayan veya fiyat çekilemeyen ürünleri sessizce atlamak yerine
@@ -605,6 +608,7 @@ class PricingAgentEngine:
             "part_name": part.name,
             "brand": part.brand,
             "status": status,
+            "reason_code": reason_code,
             "note": note_text
         }, ensure_ascii=False)
         no_evidence = {
@@ -652,6 +656,7 @@ class PricingAgentEngine:
                 "brand": part.brand,
                 "current_price": current_price,
                 "status": status,
+                "reason_code": reason_code,
                 "note": note_text
             }
         )
@@ -763,6 +768,7 @@ class PricingAgentEngine:
             "raw_offer_count": r.get("raw_offer_count") or 0,
             "judge_summary": r.get("judge_summary") or {},
             "ladder": r.get("ladder") or [],
+            "domain_outcomes": r.get("domain_outcomes") or {},
             "equivalent_median": (r.get("equivalent_reference") or {}).get("median"),
         }
         if match_type == "NOT_FOUND":
@@ -789,6 +795,26 @@ class PricingAgentEngine:
             entry["reason"] = "Güncel TL ilan bulunamadı"
             entry["reason_code"] = "NO_LISTINGS"
         return entry
+
+    def _append_scan_report(self, summary_data: Dict[str, Any], entry: Dict[str, Any]) -> None:
+        summary_data["scan_report"].append(entry)
+        if entry.get("reason_code"):
+            agent_logger.info(
+                f"[TARAMA] part_id={entry['part_id']} OEM={entry['oem_code'] or '-'} "
+                f"reason_code={entry['reason_code']} neden={entry['reason']}"
+            )
+
+    def _record_domains(self, db: Session, research: Optional[Dict[str, Any]]) -> None:
+        """Denenen domain sayaçlarını yazar; hata taramayı durdurmaz."""
+        outcomes = (research or {}).get("domain_outcomes")
+        if not outcomes:
+            return
+        try:
+            record_scan_outcomes(db, outcomes)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.warning(f"Domain güvenilirlik sayaçları yazılamadı: {exc}")
 
     def _log_audit(self, db: Session, action: str, entity_id: int, details: Any):
         """AuditLog tablosuna kayıt oluşturur."""
@@ -873,8 +899,11 @@ class PricingAgentEngine:
                     barcode=part.barcode,
                     category=part.category,
                     vehicle=part.compatible_vehicles or part.model,
+                    domain_health=load_domain_health(db),
                 )
                 research = next((r.get("research") for r in scraped_results or [] if r.get("research")), None)
+                if not is_dry_run:
+                    self._record_domains(db, research)
                 if not scraped_results:
                     logger.warning(f"OEM: {oem} için hiçbir kaynak yanıt vermedi. NOT_FOUND olarak işaretleniyor.")
                     if not is_dry_run:
@@ -883,10 +912,11 @@ class PricingAgentEngine:
                             part=part,
                             source_site="GoogleShopping",
                             source_url=None,
-                            reason_detail="Hiçbir kaynak yanıt vermedi"
+                            reason_detail="Hiçbir kaynak yanıt vermedi",
+                            reason_code="NO_LISTINGS",
                         )
                     summary_data["not_found"] += 1
-                    summary_data["scan_report"].append(self._scan_report_entry(db, part, research))
+                    self._append_scan_report(summary_data, self._scan_report_entry(db, part, research))
                     continue
 
                 processed_for_part = False
@@ -997,6 +1027,7 @@ class PricingAgentEngine:
                     break
 
                 # GÖREV 2: Ürün hiçbir şekilde bulunamazsa sessizce atlamak YASAKTIR; NOT_FOUND kaydı oluştur.
+                entry = self._scan_report_entry(db, part, research, validation_note=None if processed_for_part else validation_note)
                 if not processed_for_part:
                     logger.info(f"OEM {oem} için geçerli piyasa fiyatı yakalanamadı. NOT_FOUND kaydı oluşturuluyor.")
                     if not is_dry_run:
@@ -1005,12 +1036,11 @@ class PricingAgentEngine:
                             part=part,
                             source_site=last_source_site,
                             source_url=last_source_url,
-                            reason_detail=last_failure_reason
+                            reason_detail=last_failure_reason,
+                            reason_code=entry["reason_code"],
                         )
                     summary_data["not_found"] += 1
-                summary_data["scan_report"].append(
-                    self._scan_report_entry(db, part, research, validation_note=None if processed_for_part else validation_note)
-                )
+                self._append_scan_report(summary_data, entry)
 
             except Exception as part_err:
                 err_msg = f"OEM {oem} ({part.name}) işlenirken beklenmedik hata: {str(part_err)}"
@@ -1023,12 +1053,12 @@ class PricingAgentEngine:
                         db.rollback()
                         self._handle_not_found_approval(
                             db=db, part=part, source_site="MultiTierAgent", source_url=None,
-                            reason_detail=str(part_err)[:200], status="ERROR",
+                            reason_detail=str(part_err)[:200], status="ERROR", reason_code="ERROR",
                         )
                     except Exception as rec_err:
                         logger.warning(f"ERROR kaydı yazılamadı: {rec_err}")
                 try:
-                    summary_data["scan_report"].append(self._scan_report_entry(db, part, research, error=str(part_err)))
+                    self._append_scan_report(summary_data, self._scan_report_entry(db, part, research, error=str(part_err)))
                 except Exception:
                     pass
 
@@ -1062,6 +1092,7 @@ class PricingAgentEngine:
             opportunity_details=summary_data["opportunity_details"],
             validation_rejected_items=summary_data["validation_rejected_items"],
             scan_report=summary_data["scan_report"],
+            reason_counts=dict(Counter(e["reason_code"] for e in summary_data["scan_report"] if e.get("reason_code"))),
         )
 
 

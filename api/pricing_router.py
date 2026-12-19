@@ -28,6 +28,7 @@ from schemas.pricing import (
     ZeroPriceCleanupRequest,
     PriceHistoryResponse,
 )
+from services.agent_learning import PriceDecision, load_domain_health, record_price_decisions, record_scan_outcomes
 from services.rate_limiter import ai_limiter, bulk_scan_limiter
 from services.scheduler import agent_scheduler
 from services.upload_security import LIST_EXTENSIONS, MAX_LIST_BYTES, read_validated_upload
@@ -82,7 +83,8 @@ def take_approval_action(
 ):
     """
     Patron onay masası: Değişimi onayla ('APPROVE') veya reddet ('REJECT').
-    Onaylanırsa yedek parçanın ana alış (ve istenirse satış) fiyatı güvenle güncellenir.
+    Onay varsayılan olarak YALNIZ perakende piyasa referansını yazar; alış ve satış fiyatı
+    ancak açık işaretle (update_buy_price / update_sell_price / custom_sell_price) değişir.
     """
     approval = (
         db.query(models.PendingPriceApproval)
@@ -124,22 +126,27 @@ def take_approval_action(
         market = to_decimal(approval.market_price)
         hist = dict(source="PRICE_AGENT", user_id=current_user.id, approval_id=approval.id,
                     batch_id=f"AP-{approval.id}", note=action_in.note)
-        # Eski istemci sözleşmesi korunur: tekli onay alış fiyatını günceller; referans ayrıca saklanır.
         _record_price_change(db, part, "market_reference_price", market, **hist)
         part.market_reference_at = now
-        _record_price_change(db, part, "buy_price", market, **hist)
+        final_prices = {"market_reference_price": market}
+        if action_in.update_buy_price:
+            _record_price_change(db, part, "buy_price", market, **hist)
+            final_prices["buy_price"] = market
         part.needs_manual_review = False
         part.proposed_buy_price = None
         part.updated_at = now
 
-        # Satış fiyatı özelleştirmesi
+        # Satış fiyatı: elle girilen > piyasa fiyatı > marj koruma (alış değişmediyse marj zaten aynıdır)
+        new_sell = None
         if action_in.custom_sell_price is not None and action_in.custom_sell_price > 0:
-            _record_price_change(db, part, "sell_price", to_decimal(action_in.custom_sell_price), **hist)
-        elif action_in.apply_to_sell_price and old_price > Decimal("0.00"):
-            # Mevcut kar marjını koruyarak satış fiyatını otomatik güncelle
-            cur_sell = to_decimal(part.sell_price)
-            markup = (cur_sell / old_price) if old_price > Decimal("0.00") else Decimal("1.30")
-            _record_price_change(db, part, "sell_price", to_decimal(part.buy_price * markup), **hist)
+            new_sell = to_decimal(action_in.custom_sell_price)
+        elif action_in.update_sell_price:
+            new_sell = market
+        elif action_in.apply_to_sell_price and action_in.update_buy_price and old_price > Decimal("0.00"):
+            new_sell = to_decimal(market * to_decimal(part.sell_price) / old_price)
+        if new_sell is not None:
+            _record_price_change(db, part, "sell_price", new_sell, **hist)
+            final_prices["sell_price"] = new_sell
 
         approval.status = "APPROVED"
         approval.reviewed_by = current_user.id
@@ -152,15 +159,17 @@ def take_approval_action(
             action="MANUAL_PRICE_APPROVED",
             entity_name="spare_parts",
             entity_id=part.id,
-            details=f"Eski: {old_price} TL -> Yeni Alış: {part.buy_price} TL, Satış: {part.sell_price} TL"
+            details=f"Piyasa referansı: {market} TL, Alış: {old_price} -> {part.buy_price} TL, Satış: {part.sell_price} TL"
         ))
+        record_price_decisions(db, [PriceDecision(approval, part, "APPROVE", final_prices)], current_user.id)
         db.commit()
 
         return {
             "status": "success",
-            "message": f"Fiyat başarıyla güncellendi: {part.buy_price} TL",
+            "message": _approval_message(final_prices),
             "new_buy_price": part.buy_price,
-            "new_sell_price": part.sell_price
+            "new_sell_price": part.sell_price,
+            "market_reference_price": part.market_reference_price,
         }
 
     elif action_type == "REJECT":
@@ -179,6 +188,7 @@ def take_approval_action(
             entity_id=approval.id,
             details=f"Teklif reddedildi: {approval.market_price} TL ({action_in.note or 'Sebep belirtilmedi'})"
         ))
+        record_price_decisions(db, [PriceDecision(approval, part, "REJECT")], current_user.id)
         db.commit()
 
         return {"status": "success", "message": "Fiyat değişikliği teklifi reddedildi."}
@@ -194,6 +204,22 @@ def take_approval_action(
 
 OPEN_APPROVAL_STATUSES = ("PENDING", "NOT_FOUND", "ERROR")
 PRICE_FIELDS = ("buy_price", "sell_price", "market_reference_price")
+
+
+def _approval_message(final_prices: dict) -> str:
+    """Onayın hangi alanları gerçekten değiştirdiğini söyler."""
+    labels = (("buy_price", "alış"), ("sell_price", "satış"))
+    changed = [f"{label} {final_prices[key]} TL" for key, label in labels if key in final_prices]
+    tail = f"; {', '.join(changed)} olarak güncellendi." if changed else "; alış ve satış fiyatı değişmedi."
+    return f"Piyasa referansı kaydedildi: {final_prices['market_reference_price']} TL{tail}"
+
+
+def _parts_by_id(db: Session, approvals: List[models.PendingPriceApproval]) -> dict:
+    ids = {a.spare_part_id for a in approvals}
+    if not ids:
+        return {}
+    rows = db.query(models.SparePart).filter(models.SparePart.id.in_(ids)).with_for_update().all()
+    return {p.id: p for p in rows}
 
 
 def _record_price_change(
@@ -301,6 +327,7 @@ def bulk_approve_pending(
     now = get_utc_now()
     batch_id = f"BA-{now.strftime('%Y%m%d%H%M%S')}-{current_user.id}"
     history_count = 0
+    decisions: List[PriceDecision] = []
     for i in ids:
         a = by_id[i]
         part = parts[a.spare_part_id]
@@ -316,6 +343,7 @@ def bulk_approve_pending(
                 approval_id=a.id, batch_id=batch_id, note=body.note,
             ):
                 history_count += 1
+        decisions.append(PriceDecision(a, part, "APPROVE", dict(changes)))
         part.market_reference_at = now
         part.needs_manual_review = False
         part.proposed_buy_price = None
@@ -324,6 +352,7 @@ def bulk_approve_pending(
         a.reviewed_by = current_user.id
         a.reviewed_at = now
         a.note = f"{a.note or ''} | Toplu onay ({current_user.username}) {body.note or ''}".strip()
+    record_price_decisions(db, decisions, current_user.id)
     db.add(models.AuditLog(
         user_id=current_user.id,
         action="BULK_PRICE_APPROVED",
@@ -360,19 +389,19 @@ def bulk_reject_pending(
         .all()
     )
     now = get_utc_now()
-    part_ids = {a.spare_part_id for a in approvals}
-    if part_ids:
-        for part in (
-            db.query(models.SparePart).filter(models.SparePart.id.in_(part_ids)).with_for_update().all()
-        ):
-            part.needs_manual_review = False
-            part.proposed_buy_price = None
-            part.updated_at = now
+    parts = _parts_by_id(db, approvals)
+    for part in parts.values():
+        part.needs_manual_review = False
+        part.proposed_buy_price = None
+        part.updated_at = now
     for a in approvals:
         a.status = "REJECTED"
         a.reviewed_by = current_user.id
         a.reviewed_at = now
         a.note = f"{a.note or ''} | Toplu ret ({current_user.username}) {body.note or ''}".strip()
+    record_price_decisions(
+        db, [PriceDecision(a, parts.get(a.spare_part_id), "REJECT") for a in approvals], current_user.id
+    )
     db.add(models.AuditLog(
         user_id=current_user.id,
         action="BULK_PRICE_REJECTED",
@@ -406,14 +435,14 @@ def bulk_delete_pending(
     )
     deleted_ids = [a.id for a in approvals]
     now = get_utc_now()
-    part_ids = {a.spare_part_id for a in approvals}
-    if part_ids:
-        for part in (
-            db.query(models.SparePart).filter(models.SparePart.id.in_(part_ids)).with_for_update().all()
-        ):
-            part.needs_manual_review = False
-            part.proposed_buy_price = None
-            part.updated_at = now
+    parts = _parts_by_id(db, approvals)
+    for part in parts.values():
+        part.needs_manual_review = False
+        part.proposed_buy_price = None
+        part.updated_at = now
+    record_price_decisions(
+        db, [PriceDecision(a, parts.get(a.spare_part_id), "DELETE") for a in approvals], current_user.id
+    )
     for a in approvals:
         db.delete(a)
     db.add(models.AuditLog(
@@ -602,20 +631,21 @@ def get_spare_parts_pending_approvals(
 @pricing_router.post("/spare-parts/approve-price/{part_id}")
 def approve_proposed_price(
     part_id: int,
+    update_buy_price: bool = False,
+    apply_to_sell_price: bool = False,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_admin)
 ):
     """
-    Önerilen alış fiyatını kabul eder:
-    - buy_price = proposed_buy_price
-    - needs_manual_review = False
-    - proposed_buy_price temizlenir
-    - Satış fiyatını kar marjını koruyarak günceller
+    Önerilen fiyatı kabul eder. Varsayılan: yalnız market_reference_price yazılır.
+    - update_buy_price=true: buy_price = önerilen fiyat
+    - apply_to_sell_price=true (update_buy_price ile): satış, kar marjı korunarak güncellenir
+    - needs_manual_review = False, proposed_buy_price temizlenir
     """
     part = db.query(models.SparePart).filter(
         models.SparePart.id == part_id,
         models.SparePart.is_deleted == False
-    ).first()
+    ).with_for_update().first()
     if not part:
         raise HTTPException(status_code=404, detail="Yedek parça bulunamadı.")
 
@@ -625,18 +655,10 @@ def approve_proposed_price(
     old_price = to_decimal(part.buy_price)
     new_price = to_decimal(part.proposed_buy_price)
     cur_sell = to_decimal(part.sell_price)
-
-    part.buy_price = new_price
+    now = get_utc_now()
     part.needs_manual_review = False
     part.proposed_buy_price = None
-
-    if old_price > Decimal("0.00") and cur_sell > Decimal("0.00"):
-        markup = cur_sell / old_price
-        part.sell_price = to_decimal(new_price * markup)
-    elif cur_sell <= Decimal("0.00"):
-        part.sell_price = to_decimal(new_price * Decimal("1.30"))
-
-    now = get_utc_now()
+    part.market_reference_at = now
     part.updated_at = now
 
     pending_appr = (
@@ -652,18 +674,36 @@ def approve_proposed_price(
         pending_appr.reviewed_by = current_user.id
         pending_appr.reviewed_at = now
 
+    final_prices = {"market_reference_price": new_price}
+    if update_buy_price:
+        final_prices["buy_price"] = new_price
+        if apply_to_sell_price and cur_sell <= Decimal("0.00"):
+            final_prices["sell_price"] = to_decimal(new_price * Decimal("1.30"))
+        elif apply_to_sell_price and old_price > Decimal("0.00"):
+            final_prices["sell_price"] = to_decimal(new_price * cur_sell / old_price)
+    for field, value in final_prices.items():
+        _record_price_change(
+            db, part, field, value, source="PRICE_AGENT", user_id=current_user.id,
+            approval_id=pending_appr.id if pending_appr else None, batch_id=f"PP-{part.id}-{now:%Y%m%d%H%M%S}",
+        )
+    # Kuyruk kaydı 0 TL ise (eski veri) onay hafızası ondan değil, onaylanan öneriden yazılır.
+    logged = pending_appr if pending_appr and to_decimal(pending_appr.market_price) > 0 else None
+    record_price_decisions(
+        db, [PriceDecision(logged, part, "APPROVE", final_prices, proposed_price=new_price)], current_user.id
+    )
+
     db.add(models.AuditLog(
         user_id=current_user.id,
         action="PROPOSED_PRICE_APPROVED",
         entity_name="spare_parts",
         entity_id=part.id,
-        details=f"Önerilen fiyat onaylandı: {old_price} TL -> {new_price} TL (Satış: {part.sell_price} TL)"
+        details=f"Önerilen fiyat onaylandı: referans {new_price} TL, alış {old_price} -> {part.buy_price} TL, satış {part.sell_price} TL"
     ))
     db.commit()
 
     return {
         "status": "success",
-        "message": f"Fiyat başarıyla onaylandı: {new_price} TL",
+        "message": _approval_message(final_prices),
         "part_id": part.id,
         "buy_price": part.buy_price,
         "sell_price": part.sell_price,
@@ -687,7 +727,7 @@ def reject_proposed_price(
     part = db.query(models.SparePart).filter(
         models.SparePart.id == part_id,
         models.SparePart.is_deleted == False
-    ).first()
+    ).with_for_update().first()
     if not part:
         raise HTTPException(status_code=404, detail="Yedek parça bulunamadı.")
 
@@ -709,6 +749,10 @@ def reject_proposed_price(
         pending_appr.status = "REJECTED"
         pending_appr.reviewed_by = current_user.id
         pending_appr.reviewed_at = now
+    if pending_appr or rejected_price is not None:
+        record_price_decisions(
+            db, [PriceDecision(pending_appr, part, "REJECT", proposed_price=rejected_price)], current_user.id
+        )
 
     db.add(models.AuditLog(
         user_id=current_user.id,
@@ -888,12 +932,18 @@ async def research_market_price(
     from config.settings import settings as _settings
     from services.market_price_agent import MATCH_TYPE_LABELS, research_prices
 
+    domain_health = load_domain_health(db)
     result = await asyncio.to_thread(
         lambda: research_prices(
             oem, brand, name, _settings.GEMINI_API_KEY, not bool(payload.force_refresh),
             mpn=mpn, barcode=barcode, category=category, vehicle=vehicle, buy_price=catalog_buy,
+            domain_health=domain_health,
         )
     )
+    outcomes = result.pop("domain_outcomes", None)
+    if outcomes:
+        record_scan_outcomes(db, outcomes)
+        db.commit()
     result["catalog_buy_price"] = catalog_buy
     result["catalog_sell_price"] = catalog_sell
     result["spare_part_id"] = part.id if part else None

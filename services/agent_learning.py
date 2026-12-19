@@ -1,0 +1,218 @@
+"""
+On-Par ERP - Ajan Geri Bildirim Katmanı (Faz 1.5)
+
+agent_feedback_logs: kullanıcının onay/red/silme kararları. domain_reliability: kaynak sitelerin sayaç ve skoru.
+
+Kurallar:
+  - Skoru yalnız kullanıcı onayı yükseltir. Taramada fiyat bulunması sayaçta görünür ama skoru ARTIRMAZ.
+  - 0 TL / fiyatsız kayıt onay olarak kaydedilemez.
+  - Skor sayaçlardan hesaplanır (bkz. compute_score); tekrar hesaplanabilir, zamanla kaymaz.
+  - Fonksiyonlar commit ETMEZ; çağıranın transaction'ına katılır.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Dict, Iterable, List, Optional
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+import models
+from models import to_decimal
+from services.web_evidence import BLOCK_COOLDOWN_SEC, host_of
+
+AGENT_PRICING = "PRICING"
+DEFAULT_SCORE = 50.0
+
+# Bir taramada domain başına tek sonuç yazılır.
+OUTCOME_VALID = "VALID"      # sayfa okundu, fiyat bulundu
+OUTCOME_LISTED = "LISTED"    # sayfa okunmadı; fiyatı arama (grounding) gösterdi
+OUTCOME_EMPTY = "EMPTY"      # sayfa okundu / yanıt geldi, fiyat yok
+OUTCOME_BLOCKED = "BLOCKED"  # 403/429/CAPTCHA/giriş duvarı
+OUTCOME_ERROR = "ERROR"      # ağ hatası: deneme sayılır, site kusuru sayılmaz
+
+_DOMAIN_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+_REDIRECT_HOST_RE = re.compile(r"(^|\.)(google\.[a-z.]+|vertexaisearch\.cloud\.google\.com)$")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: Optional[datetime]) -> Optional[datetime]:
+    return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
+
+
+def normalize_domain(value: Optional[str]) -> Optional[str]:
+    """URL veya alan adından domain; yönlendirme adresleri ve alan adı olmayan etiketler için None."""
+    raw = (value or "").strip().lower()
+    host = host_of(raw) if "://" in raw else raw.removeprefix("www.")
+    host = host.split(":")[0]
+    if len(host) > 200 or not _DOMAIN_RE.match(host) or _REDIRECT_HOST_RE.search(host):
+        return None
+    return host
+
+
+def compute_score(approved: int, rejected: int, empty: int, blocked: int) -> Decimal:
+    """0-100. 50'den başlar; onay yükseltir, red / boş sonuç / bot engeli düşürür (son ikisi sınırlı etkili)."""
+    score = (
+        DEFAULT_SCORE
+        + 50.0 * (approved - rejected) / (approved + rejected + 10)
+        - 15.0 * empty / (empty + 20)
+        - 25.0 * blocked / (blocked + 5)
+    )
+    return to_decimal(min(100.0, max(0.0, score)))
+
+
+# ---------------------------------------------------------------------------
+# Sıralama
+# ---------------------------------------------------------------------------
+def load_domain_health(db: Session) -> Dict[str, Dict[str, Any]]:
+    """Fiyat ajanına (ayrı thread) verilecek salt okunur görüntü."""
+    rows = db.query(
+        models.DomainReliability.domain,
+        models.DomainReliability.reliability_score,
+        models.DomainReliability.cooldown_until,
+    ).all()
+    return {d: {"score": float(s), "cooldown_until": _aware(c)} for d, s, c in rows}
+
+
+def order_by_reliability(
+    urls: Iterable[str], health: Optional[Dict[str, Dict[str, Any]]], now: Optional[datetime] = None
+) -> List[str]:
+    """Yüksek skor önce; cooldown'daki domain atlanır, süresi dolmuş olan en sonda yeniden denenir."""
+    now = now or _now()
+    ranked = []
+    for url in urls:
+        h = (health or {}).get(normalize_domain(url) or "", {})
+        until = h.get("cooldown_until")
+        if until and until > now:
+            continue
+        ranked.append((until is not None, -h.get("score", DEFAULT_SCORE), url))
+    return [url for _, _, url in sorted(ranked, key=lambda r: r[:2])]
+
+
+# ---------------------------------------------------------------------------
+# Kayıt
+# ---------------------------------------------------------------------------
+def _locked_domain(db: Session, domain: str) -> models.DomainReliability:
+    query = db.query(models.DomainReliability).filter(models.DomainReliability.domain == domain).with_for_update()
+    row = query.first()
+    if row is None:
+        row = models.DomainReliability(
+            domain=domain, total_attempts=0, valid_price_count=0, zero_or_empty_count=0, bot_block_count=0,
+            approved_count=0, rejected_count=0, reliability_score=to_decimal(DEFAULT_SCORE),
+        )
+        try:
+            with db.begin_nested():
+                db.add(row)
+        except IntegrityError:  # aynı anda başka işlem ekledi
+            row = query.one()
+    return row
+
+
+def _rescore(row: models.DomainReliability) -> None:
+    row.reliability_score = compute_score(
+        row.approved_count, row.rejected_count, row.zero_or_empty_count, row.bot_block_count
+    )
+
+
+def record_scan_outcomes(db: Session, outcomes: Dict[str, str], now: Optional[datetime] = None) -> None:
+    """Bir ürün taramasında denenen domain'lerin sayaçlarını günceller ({domain: OUTCOME_*})."""
+    now = now or _now()
+    for domain in sorted(outcomes or {}):  # sabit kilit sırası
+        outcome = outcomes[domain]
+        row = _locked_domain(db, domain)
+        row.total_attempts += 1
+        row.last_checked_at = now
+        if outcome in (OUTCOME_VALID, OUTCOME_LISTED):
+            row.valid_price_count += 1
+        elif outcome == OUTCOME_EMPTY:
+            row.zero_or_empty_count += 1
+        elif outcome == OUTCOME_BLOCKED:
+            row.bot_block_count += 1
+            row.cooldown_until = now + timedelta(seconds=BLOCK_COOLDOWN_SEC)
+        if outcome == OUTCOME_VALID and row.cooldown_until and _aware(row.cooldown_until) <= now:
+            row.cooldown_until = None
+        _rescore(row)
+    db.flush()
+
+
+@dataclass
+class PriceDecision:
+    """Kullanıcının tek bir fiyat önerisi hakkındaki kararı. action: APPROVE | REJECT | DELETE."""
+    approval: Optional[models.PendingPriceApproval]
+    part: Optional[models.SparePart]
+    action: str
+    final_prices: Dict[str, Any] = field(default_factory=dict)
+    proposed_price: Any = None  # onay kaydı olmayan (yalnız proposed_buy_price) parçalar için
+
+
+def _approval_domain(a: Optional[models.PendingPriceApproval]) -> Optional[str]:
+    if a is None or (a.source_site or "").startswith("Toptancı Listesi"):
+        return None
+    return normalize_domain(a.source_url) or normalize_domain(a.source_name)
+
+
+def _reason_code(a: Optional[models.PendingPriceApproval]) -> Optional[str]:
+    try:
+        return json.loads(a.raw_extracted_data).get("reason_code") if a and a.raw_extracted_data else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def record_price_decisions(db: Session, decisions: List[PriceDecision], user_id: Optional[int]) -> None:
+    """Her karar için bir agent_feedback_logs satırı yazar ve kaynak domain'in skorunu günceller."""
+    now = _now()
+    tally: Dict[str, List[int]] = {}
+    for d in decisions:
+        a = d.approval
+        price = to_decimal(a.market_price if a is not None else d.proposed_price)
+        approved = d.action == "APPROVE"
+        if approved and price <= 0:
+            raise ValueError("0 TL / fiyatsız öneri onay olarak kaydedilemez.")
+        reason_code = _reason_code(a)
+        error_type = None
+        if price <= 0:
+            error_type = "BOT_BLOCK" if reason_code == "BOT_BLOCK" else "ZERO_PRICE"
+        elif not approved and a is not None and a.is_outlier:
+            error_type = "OUTLIER"
+        domain = _approval_domain(a)
+        part_id = a.spare_part_id if a is not None else d.part.id
+        db.add(models.AgentFeedbackLog(
+            agent_name=AGENT_PRICING,
+            input_ref=str(part_id),
+            category=d.part.category if d.part is not None else None,
+            source_domain=domain,
+            raw_ai_output={
+                "approval_id": a.id if a is not None else None,
+                "market_price": str(price),
+                "current_price": str(to_decimal(a.current_price)) if a is not None else None,
+                "change_percentage": str(to_decimal(a.change_percentage)) if a is not None else None,
+                "confidence_score": a.confidence_score if a is not None else None,
+                "match_type": a.match_type if a is not None else None,
+                "matched_title": a.raw_matched_title if a is not None else None,
+                # Sorgu dizesi token/oturum bilgisi taşıyabilir; saklanmaz.
+                "source_url": re.split(r"[?#]", a.source_url)[0] if a is not None and a.source_url else None,
+                "reason_code": reason_code,
+            },
+            user_final_output={"action": d.action, **{k: str(to_decimal(v)) for k, v in d.final_prices.items()}},
+            was_corrected=False,
+            decision="APPROVED" if approved else ("REJECTED" if price > 0 else "NOT_FOUND"),
+            error_type=error_type,
+            created_by_user_id=user_id,
+            created_at=now,
+        ))
+        if domain:
+            tally.setdefault(domain, [0, 0])[0 if approved else 1] += 1
+    for domain in sorted(tally):  # sabit kilit sırası
+        row = _locked_domain(db, domain)
+        row.approved_count += tally[domain][0]
+        row.rejected_count += tally[domain][1]
+        _rescore(row)
+    db.flush()

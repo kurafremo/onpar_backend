@@ -56,7 +56,7 @@ from services.scheduler import agent_scheduler
 
 
 def ensure_database_schema_columns(db_engine) -> None:
-    """Mevcut PostgreSQL / SQLite veritabanlarında eksik sütunları idempotent olarak doğrular ve ekler."""
+    """Mevcut PostgreSQL / SQLite veritabanlarında eksik tablo ve sütunları idempotent olarak doğrular ve ekler."""
     try:
         insp = inspect(db_engine)
         existing_tables = set(insp.get_table_names())
@@ -133,6 +133,12 @@ def ensure_database_schema_columns(db_engine) -> None:
                         "ALTER TABLE sale_records ALTER COLUMN payment_method TYPE VARCHAR(50)"
                     )
                 )
+        # Faz 1.5: ajan geri bildirim tabloları (varsa dokunulmaz)
+        models.Base.metadata.create_all(
+            bind=db_engine,
+            tables=[models.AgentFeedbackLog.__table__, models.DomainReliability.__table__],
+            checkfirst=True,
+        )
     except Exception as schema_exc:
         logger.warning(f"Otomatik şema sütun kontrolü uyarısı: {schema_exc}")
 

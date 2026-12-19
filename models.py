@@ -5,8 +5,9 @@ Version: 4.1.0 (Faz 3 Enterprise B2B, Numeric/Decimal Finansal Hassasiyet, Toros
 
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
-from sqlalchemy import Column, Integer, String, Float, Numeric, DateTime, ForeignKey, Boolean, Text
+from sqlalchemy import Column, Integer, String, Float, Numeric, DateTime, ForeignKey, Boolean, Text, Index, JSON
 from sqlalchemy import event, or_
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship, Session as _OrmSession, with_loader_criteria
 from sqlalchemy.sql import func
 from database import Base
@@ -360,6 +361,48 @@ class PriceHistory(Base):
     created_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
     reverted_at = Column(DateTime(timezone=True), nullable=True)
     reverted_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+
+class AgentFeedbackLog(Base):
+    """Tüm ajanların ortak geri bildirim günlüğü: yalnız kullanıcı kararları yazılır."""
+    __tablename__ = "agent_feedback_logs"
+    __table_args__ = (
+        Index("idx_agent_feedback_agent_created", "agent_name", "created_at"),
+        Index("idx_agent_feedback_agent_supplier", "agent_name", "supplier_id"),
+        Index("idx_agent_feedback_agent_domain", "agent_name", "source_domain"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    agent_name = Column(String(40), nullable=False)                  # PRICING | BARCODE_OEM | INVOICE_PARSER | SALE_PRICE_SUGGESTION
+    input_ref = Column(String(100), nullable=True)                   # ürün ID, barkod, fatura ID veya tedarikçi ID
+    supplier_id = Column(Integer, ForeignKey("suppliers.id", ondelete="SET NULL"), nullable=True)
+    category = Column(String(100), nullable=True)
+    source_domain = Column(String(200), nullable=True)
+    raw_ai_output = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    user_final_output = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    selected_rank = Column(Integer, nullable=True)
+    was_corrected = Column(Boolean, nullable=False, default=False)
+    decision = Column(String(20), nullable=False)                    # APPROVED | CORRECTED | REJECTED | NOT_FOUND
+    error_type = Column(String(40), nullable=True)                   # ZERO_PRICE | WRONG_MATCH | OUTLIER | BOT_BLOCK ...
+    created_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=get_utc_now)
+
+
+class DomainReliability(Base):
+    """Kaynak sitenin tarama sayaçları ve güvenilirlik skoru (bkz. services/agent_learning.py)."""
+    __tablename__ = "domain_reliability"
+
+    id = Column(Integer, primary_key=True, index=True)
+    domain = Column(String(200), unique=True, index=True, nullable=False)
+    total_attempts = Column(Integer, nullable=False, default=0)
+    valid_price_count = Column(Integer, nullable=False, default=0)
+    zero_or_empty_count = Column(Integer, nullable=False, default=0)
+    bot_block_count = Column(Integer, nullable=False, default=0)
+    approved_count = Column(Integer, nullable=False, default=0)
+    rejected_count = Column(Integer, nullable=False, default=0)
+    reliability_score = Column(Numeric(5, 2), nullable=False, default=Decimal("50.00"))  # 0-100
+    cooldown_until = Column(DateTime(timezone=True), nullable=True)
+    last_checked_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class OpportunityProduct(Base):

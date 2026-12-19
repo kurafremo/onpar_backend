@@ -214,8 +214,23 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
     # 5. FRONTEND APPROVALS API ENDPOINTS
     # =========================================================================
 
+    @staticmethod
+    def _part_only_db(part):
+        """SparePart sorgusuna `part`, diğer modellere None döndüren sahte oturum."""
+        db = MagicMock()
+
+        def query(model):
+            q = MagicMock()
+            found = part if model is models.SparePart else None
+            q.filter.return_value.first.return_value = found
+            q.filter.return_value.with_for_update.return_value.first.return_value = found
+            return q
+
+        db.query.side_effect = query
+        return db
+
     def test_approve_proposed_price_endpoint(self):
-        """approve-price/{part_id} çağrıldığında buy_price = proposed_buy_price olmalı ve bayrak sıfırlanmalıdır."""
+        """approve-price/{part_id}?update_buy_price=true: buy_price = proposed_buy_price olmalı ve bayrak sıfırlanmalıdır."""
         part = models.SparePart(
             id=202,
             name="Hava Filtresi",
@@ -226,11 +241,10 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
             is_deleted=False
         )
 
-        db = MagicMock()
-        db.query().filter().first.return_value = part
+        db = self._part_only_db(part)
         mock_user = models.User(id=1, username="patron", role="patron")
 
-        res = approve_proposed_price(part_id=202, db=db, current_user=mock_user)
+        res = approve_proposed_price(part_id=202, update_buy_price=True, db=db, current_user=mock_user)
 
         self.assertEqual(res["status"], "success")
         self.assertEqual(part.buy_price, 250.0)
@@ -250,8 +264,7 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
             is_deleted=False
         )
 
-        db = MagicMock()
-        db.query().filter().first.return_value = part
+        db = self._part_only_db(part)
         mock_user = models.User(id=1, username="patron", role="patron")
 
         res = reject_proposed_price(part_id=303, db=db, current_user=mock_user)

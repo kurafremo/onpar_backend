@@ -26,6 +26,7 @@ class AutomotiveMarketScraper:
         barcode: Optional[str] = None,
         category: Optional[str] = None,
         vehicle: Optional[str] = None,
+        domain_health: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Yasal uyumlu fiyat ajanı (market_price_agent) ile araştırır. Sonuç bulunursa
@@ -42,11 +43,12 @@ class AutomotiveMarketScraper:
                     lambda: research_prices(
                         cleaned_oem, brand, part_name, settings.GEMINI_API_KEY,
                         barcode=barcode, category=category, vehicle=vehicle, buy_price=buy_price,
+                        domain_health=domain_health,
                     )
                 )
             except Exception as exc:
                 logger.warning(f"Çok katmanlı fiyat ajanı hata verdi: {exc}")
-                research = {"status": "ERROR", "count": 0, "sources": [], "warnings": [str(exc)]}
+                research = {"status": "ERROR", "reason_code": "ERROR", "reason": f"Ajan hatası: {str(exc)[:160]}", "count": 0, "sources": [], "warnings": [str(exc)]}
             first_url = (research.get("sources") or [{}])[0].get("url") if research.get("sources") else None
             results.append({
                 "source_site": "MultiTierAgent",
