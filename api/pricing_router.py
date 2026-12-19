@@ -29,6 +29,7 @@ from schemas.pricing import (
     PriceHistoryResponse,
 )
 from services.agent_learning import PriceDecision, load_domain_health, record_price_decisions, record_scan_outcomes
+from services.price_history import record_price_change as _record_price_change
 from services.rate_limiter import ai_limiter, bulk_scan_limiter
 from services.scheduler import agent_scheduler
 from services.upload_security import LIST_EXTENSIONS, MAX_LIST_BYTES, read_validated_upload
@@ -220,41 +221,6 @@ def _parts_by_id(db: Session, approvals: List[models.PendingPriceApproval]) -> d
         return {}
     rows = db.query(models.SparePart).filter(models.SparePart.id.in_(ids)).with_for_update().all()
     return {p.id: p for p in rows}
-
-
-def _record_price_change(
-    db: Session,
-    part: models.SparePart,
-    field: str,
-    new_value: Optional[Decimal],
-    *,
-    source: str,
-    user_id: Optional[int],
-    approval_id: Optional[int] = None,
-    batch_id: Optional[str] = None,
-    note: Optional[str] = None,
-) -> Optional[models.PriceHistory]:
-    """Parça fiyat alanını değiştirir ve price_history satırı yazar (değer aynıysa yazmaz)."""
-    old_raw = getattr(part, field)
-    old_value = to_decimal(old_raw) if old_raw is not None else None
-    new_q = to_decimal(new_value) if new_value is not None else None
-    if old_value == new_q:
-        return None
-    setattr(part, field, new_q)
-    row = models.PriceHistory(
-        spare_part_id=part.id,
-        field=field,
-        old_price=old_value,
-        new_price=new_q,
-        source=source,
-        approval_id=approval_id,
-        batch_id=batch_id,
-        user_id=user_id,
-        note=(note or None),
-        created_at=get_utc_now(),
-    )
-    db.add(row)
-    return row
 
 
 def _approval_is_outlier(a: models.PendingPriceApproval) -> bool:

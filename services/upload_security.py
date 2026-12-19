@@ -17,6 +17,8 @@ MAX_XLSX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # zip bombası koruması
 
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 LIST_EXTENSIONS = frozenset({".csv", ".xlsx"})
+MAX_INVOICE_BYTES = 10 * 1024 * 1024
+INVOICE_EXTENSIONS = frozenset({".xml", ".pdf", ".jpg", ".jpeg", ".png"})
 
 # CSV düz metindir; bu imzalarla başlayan içerik uzantısı değiştirilmiş ikili dosyadır.
 _BINARY_PREFIXES = (b"MZ", b"PK\x03\x04", b"%PDF", b"\x7fELF", b"\xd0\xcf\x11\xe0", b"\xff\xd8\xff", b"\x89PNG", b"GIF8")
@@ -49,6 +51,14 @@ def _is_plain_csv(content: bytes) -> bool:
     return not content.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<")
 
 
+def _is_xml(content: bytes) -> bool:
+    """Yalnız biçim kontrolü; DTD/varlık reddi services/invoice_parser.py içindedir."""
+    if b"\x00" in content[:1024]:  # UTF-16/32 veya ikili; GİB faturaları UTF-8'dir
+        return False
+    head = content.removeprefix(b"\xef\xbb\xbf").lstrip()[:200].lower()
+    return head.startswith(b"<") and not head.startswith((b"<!doctype html", b"<html", b"<svg"))
+
+
 def signature_matches(ext: str, content: bytes) -> bool:
     if ext in (".jpg", ".jpeg"):
         return content.startswith(b"\xff\xd8\xff")
@@ -60,6 +70,10 @@ def signature_matches(ext: str, content: bytes) -> bool:
         return _is_xlsx(content)
     if ext == ".csv":
         return _is_plain_csv(content)
+    if ext == ".xml":
+        return _is_xml(content)
+    if ext == ".pdf":
+        return content.startswith(b"%PDF-")
     return False
 
 

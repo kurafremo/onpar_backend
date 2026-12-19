@@ -2,3 +2,4 @@ db_data/
 __pycache__/
 *.pyc
 .env
+private_uploads/

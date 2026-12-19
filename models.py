@@ -5,7 +5,7 @@ Version: 4.1.0 (Faz 3 Enterprise B2B, Numeric/Decimal Finansal Hassasiyet, Toros
 
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
-from sqlalchemy import Column, Integer, String, Float, Numeric, DateTime, ForeignKey, Boolean, Text, Index, JSON
+from sqlalchemy import Column, Integer, String, Float, Numeric, Date, DateTime, ForeignKey, Boolean, Text, Index, JSON, UniqueConstraint, text
 from sqlalchemy import event, or_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship, Session as _OrmSession, with_loader_criteria
@@ -126,6 +126,11 @@ class SparePart(Base):
     # buy_price yalnız kullanıcı açıkça isterse değişir.
     market_reference_price = Column(Numeric(10, 2), nullable=True)
     market_reference_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Faz 2: fatura onayından gelen maliyetler (stok birimi başına). İkisi de KDV esası
+    # `invoice_cost_includes_vat` ayarına göre yazılır; buy_price son alışı izler.
+    last_purchase_price = Column(Numeric(10, 2), nullable=True)
+    avg_purchase_cost = Column(Numeric(10, 2), nullable=True)        # Ağırlıklı ortalama
 
     # Satış kayıtları bağlantısı
     sales = relationship("SaleRecord", back_populates="spare_part")
@@ -299,6 +304,7 @@ class SupplierTransaction(Base):
     amount = Column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
     payment_method = Column(String(50), default="Nakit") # Nakit, Havale/EFT, Kredi Kartı, Çek/Senet
     document_no = Column(String(100), nullable=True)      # Fatura/İrsaliye/Dekont No
+    due_date = Column(Date, nullable=True)                # Vade (fatura onayından)
     description = Column(Text, nullable=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
@@ -791,6 +797,153 @@ class SupplierPriceListItem(Base):
     import_batch = Column(String(40), nullable=False, index=True)
     imported_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     imported_at = Column(DateTime(timezone=True), default=get_utc_now, index=True)
+
+
+# --- FAZ 2: FATURA İÇE AKTARMA ---
+_ACTIVE_INVOICE = "status IN ('DRAFT', 'APPROVED')"
+
+
+class PurchaseInvoice(Base):
+    """Tedarikçi alış faturası. status: DRAFT -> APPROVED -> REVERTED, DRAFT -> REJECTED.
+
+    Onaya kadar stok/maliyet/cari değişmez. Mükerrer engeli yalnız DRAFT/APPROVED kayıtlarda geçerlidir;
+    reddedilen veya geri alınan fatura yeniden yüklenebilir.
+    """
+    __tablename__ = "purchase_invoices"
+    __table_args__ = (
+        Index("uq_purchase_invoice_ettn", "ettn", unique=True,
+              postgresql_where=text(_ACTIVE_INVOICE), sqlite_where=text(_ACTIVE_INVOICE)),
+        Index("uq_purchase_invoice_supplier_no_date", "supplier_id", "invoice_no", "invoice_date", unique=True,
+              postgresql_where=text(_ACTIVE_INVOICE), sqlite_where=text(_ACTIVE_INVOICE)),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    status = Column(String(20), nullable=False, default="DRAFT", index=True)
+    source_type = Column(String(10), nullable=False)                 # XML | PDF | IMAGE
+    parser = Column(String(20), nullable=False)                      # UBL | PDF_TEXT | GEMINI
+    supplier_id = Column(Integer, ForeignKey("suppliers.id", ondelete="SET NULL"), nullable=True, index=True)
+    supplier_name = Column(String(200), nullable=True)               # Faturada yazan ünvan
+    supplier_tax_number = Column(String(20), nullable=True)
+    ettn = Column(String(36), nullable=True)
+    invoice_no = Column(String(50), nullable=True)
+    invoice_date = Column(Date, nullable=True)
+    due_date = Column(Date, nullable=True)
+    currency = Column(String(3), nullable=False, default="TRY")
+    subtotal = Column(Numeric(12, 2), nullable=True)                 # Mal/hizmet toplamı (KDV hariç)
+    vat_total = Column(Numeric(12, 2), nullable=True)
+    payable_total = Column(Numeric(12, 2), nullable=True)            # Ödenecek tutar
+    confidence = Column(Integer, nullable=True)                      # 0-100 (yalnız GEMINI)
+    parse_warnings = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+
+    file_name = Column(String(255), nullable=True)                   # İstemcinin gönderdiği ad (yalnız gösterim)
+    file_path = Column(String(255), nullable=True)                   # Korumalı klasördeki ad
+    file_sha256 = Column(String(64), nullable=True, index=True)
+
+    cost_includes_vat = Column(Boolean, nullable=True)               # Onay anındaki maliyet esası
+    supplier_transaction_id = Column(Integer, ForeignKey("supplier_transactions.id", ondelete="SET NULL"), nullable=True)
+    debt_amount = Column(Numeric(10, 2), nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=get_utc_now, index=True)
+    approved_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at = Column(DateTime(timezone=True), nullable=True)
+    closed_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)   # Red / geri alma
+    closed_at = Column(DateTime(timezone=True), nullable=True)
+    close_note = Column(Text, nullable=True)
+
+    supplier = relationship("Supplier")
+    items = relationship("PurchaseInvoiceItem", back_populates="invoice", cascade="all, delete-orphan",
+                         order_by="PurchaseInvoiceItem.line_no")
+
+
+class PurchaseInvoiceItem(Base):
+    __tablename__ = "purchase_invoice_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    invoice_id = Column(Integer, ForeignKey("purchase_invoices.id", ondelete="CASCADE"), nullable=False, index=True)
+    line_no = Column(Integer, nullable=False)
+    supplier_code = Column(String(100), nullable=True)
+    raw_name = Column(String(300), nullable=False)
+    brand = Column(String(100), nullable=True)
+    barcode = Column(String(50), nullable=True)
+    oem_code = Column(String(100), nullable=True)
+    quantity = Column(Numeric(12, 3), nullable=False)                # Faturadaki miktar
+    unit = Column(String(20), nullable=True)                         # ADET, KOLI, KUTU ...
+    pack_multiplier = Column(Integer, nullable=False, default=1)     # 1 fatura birimi = kaç stok adedi
+    unit_price = Column(Numeric(14, 4), nullable=False)              # İskontosuz, KDV hariç
+    discount_rates = Column(String(60), nullable=True)               # Kademeli: "10+5"
+    vat_rate = Column(Numeric(5, 2), nullable=False, default=Decimal("20.00"))
+    net_unit_cost = Column(Numeric(14, 4), nullable=True)            # Stok adedi başına, KDV hariç
+    gross_unit_cost = Column(Numeric(14, 4), nullable=True)          # Stok adedi başına, KDV dahil
+    line_total = Column(Numeric(12, 2), nullable=True)               # Faturada yazan satır toplamı (KDV hariç)
+    warnings = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    ai_output = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)  # İlk okuma (düzeltme kıyası için)
+
+    action = Column(String(10), nullable=True)                       # LINK | NEW | SKIP | None (karar bekliyor)
+    spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="SET NULL"), nullable=True, index=True)
+    match_method = Column(String(10), nullable=True)                 # ALIAS | BARCODE | OEM | NAME | MANUAL
+    candidates = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    new_part_name = Column(String(200), nullable=True)               # action=NEW: boşsa raw_name
+    new_part_category = Column(String(100), nullable=True)
+
+    # Onay anı görüntüsü; "Faturayı Geri Al" bunları kullanır.
+    stock_added = Column(Integer, nullable=True)
+    applied_cost = Column(Numeric(10, 2), nullable=True)
+    created_part = Column(Boolean, nullable=False, default=False)
+    prev_buy_price = Column(Numeric(10, 2), nullable=True)
+    prev_last_purchase_price = Column(Numeric(10, 2), nullable=True)
+    prev_avg_purchase_cost = Column(Numeric(10, 2), nullable=True)
+    new_avg_purchase_cost = Column(Numeric(10, 2), nullable=True)
+
+    invoice = relationship("PurchaseInvoice", back_populates="items")
+    spare_part = relationship("SparePart")
+
+
+class SupplierProductAlias(Base):
+    """Tedarikçinin ürün kodu/adı -> stok kartı. Yalnız onaylanan faturadan öğrenilir."""
+    __tablename__ = "supplier_product_aliases"
+    __table_args__ = (UniqueConstraint("supplier_id", "alias_key", name="uq_supplier_alias_key"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    supplier_id = Column(Integer, ForeignKey("suppliers.id", ondelete="CASCADE"), nullable=False, index=True)
+    alias_key = Column(String(310), nullable=False)                  # "C:<kod>" veya kod yoksa "N:<ad>"
+    supplier_code = Column(String(100), nullable=True)
+    raw_name = Column(String(300), nullable=True)
+    spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="CASCADE"), nullable=False, index=True)
+    unit = Column(String(20), nullable=True)
+    pack_multiplier = Column(Integer, nullable=False, default=1)
+    confirm_count = Column(Integer, nullable=False, default=1)
+    last_invoice_id = Column(Integer, ForeignKey("purchase_invoices.id", ondelete="SET NULL"), nullable=True, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=get_utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=get_utc_now, onupdate=get_utc_now)
+
+    spare_part = relationship("SparePart")
+
+
+class SalePriceUpdateQueue(Base):
+    """Alışı değişen ürünlerin satış fiyatı inceleme kuyruğu (Faz 3 sayfası bunu yönetir).
+
+    status: PENDING | APPLIED | DISMISSED | CANCELLED (kaynak fatura geri alındı)
+    """
+    __tablename__ = "sale_price_update_queue"
+    __table_args__ = (Index("idx_sale_price_queue_status_created", "status", "created_at"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    spare_part_id = Column(Integer, ForeignKey("spare_parts.id", ondelete="CASCADE"), nullable=False, index=True)
+    source = Column(String(20), nullable=False, default="INVOICE")   # INVOICE | MANUAL
+    reason = Column(String(20), nullable=False, default="COST_CHANGE")  # COST_CHANGE | NEW_PRODUCT
+    invoice_id = Column(Integer, ForeignKey("purchase_invoices.id", ondelete="SET NULL"), nullable=True, index=True)
+    old_buy_price = Column(Numeric(10, 2), nullable=True)
+    new_buy_price = Column(Numeric(10, 2), nullable=True)
+    avg_purchase_cost = Column(Numeric(10, 2), nullable=True)
+    current_sell_price = Column(Numeric(10, 2), nullable=True)
+    suggested_sell_price = Column(Numeric(10, 2), nullable=True)     # Faz 3 doldurur
+    applied_sell_price = Column(Numeric(10, 2), nullable=True)       # Faz 3 doldurur
+    status = Column(String(20), nullable=False, default="PENDING")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=get_utc_now)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+    reviewed_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    spare_part = relationship("SparePart")
 
 
 class AppSetting(Base):

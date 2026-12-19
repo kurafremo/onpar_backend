@@ -45,6 +45,7 @@ from api.deps import (
 from api.executive_router import executive_router
 from api.parts_router import parts_router
 from api.pricing_router import pricing_router
+from api.purchase_invoices_router import purchase_invoices_router
 from api.sales_router import sales_router
 from api.suppliers_router import suppliers_router
 from api.system_router import system_router
@@ -78,6 +79,11 @@ def ensure_database_schema_columns(db_engine) -> None:
             "spare_parts": [
                 ("market_reference_price", "NUMERIC(10, 2)"),
                 ("market_reference_at", "TIMESTAMP WITH TIME ZONE"),
+                ("last_purchase_price", "NUMERIC(10, 2)"),
+                ("avg_purchase_cost", "NUMERIC(10, 2)"),
+            ],
+            "supplier_transactions": [
+                ("due_date", "DATE"),
             ],
             "pending_price_approvals": [
                 ("confidence_score", "INTEGER"),
@@ -133,10 +139,17 @@ def ensure_database_schema_columns(db_engine) -> None:
                         "ALTER TABLE sale_records ALTER COLUMN payment_method TYPE VARCHAR(50)"
                     )
                 )
-        # Faz 1.5: ajan geri bildirim tabloları (varsa dokunulmaz)
+        # Faz 1.5 + Faz 2 tabloları (varsa dokunulmaz)
         models.Base.metadata.create_all(
             bind=db_engine,
-            tables=[models.AgentFeedbackLog.__table__, models.DomainReliability.__table__],
+            tables=[
+                models.AgentFeedbackLog.__table__,
+                models.DomainReliability.__table__,
+                models.PurchaseInvoice.__table__,
+                models.PurchaseInvoiceItem.__table__,
+                models.SupplierProductAlias.__table__,
+                models.SalePriceUpdateQueue.__table__,
+            ],
             checkfirst=True,
         )
     except Exception as schema_exc:
@@ -245,6 +258,7 @@ app.include_router(customers_router)
 app.include_router(suppliers_router)
 app.include_router(cash_router)
 app.include_router(pricing_router)
+app.include_router(purchase_invoices_router)
 app.include_router(toros_router)
 app.include_router(ai_router)
 app.include_router(executive_router)

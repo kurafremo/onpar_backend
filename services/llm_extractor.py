@@ -155,16 +155,17 @@ def create_configured_gemini_client(api_key: str, timeout_ms: Optional[int] = No
 
 def generate_gemini_text_with_fallback(
     api_key: str,
-    prompt: str,
+    prompt: Any,
     primary_model: Optional[str] = None,
     max_retries_per_model: Optional[int] = None,
     base_delay_seconds: Optional[float] = None,
     timeout_ms: Optional[int] = None,
     client: Optional[Any] = None,
     context_tag: str = "AI",
+    config: Optional[Any] = None,
 ) -> Tuple[str, str]:
     """
-    Senkron Gemini metin üretimi:
+    Senkron Gemini metin üretimi (prompt: metin veya [Part, metin]; config: GenerateContentConfig):
     - settings.GEMINI_MODEL ile başlar
     - 429/500/502/503/504/timeout hatalarında kısa bekleme ile tekrar dener (retry)
     - 404 veya tekrar deneme başarısızlığında otomatik olarak yedek modele (fallback) geçer
@@ -192,9 +193,11 @@ def generate_gemini_text_with_fallback(
     for model_idx, model_name in enumerate(candidates, start=1):
         for attempt in range(1, max_attempts + 1):
             try:
+                extra = {"config": config} if config is not None else {}
                 response = gemini_client.models.generate_content(
                     model=model_name,
                     contents=prompt,
+                    **extra,
                 )
                 text_out = (getattr(response, "text", None) or "").strip()
                 if text_out:
@@ -208,10 +211,11 @@ def generate_gemini_text_with_fallback(
                 last_exc = exc
                 code, retry_same, allow_fallback = classify_gemini_error(exc)
                 last_code = code
+                detail = str(exc).replace(api_key, "***") if api_key else str(exc)
                 logger.error(
                     f"[{context_tag}] Google Gemini API Hatası | Model='{model_name}' "
                     f"({model_idx}/{len(candidates)}) | Deneme={attempt}/{max_attempts} | "
-                    f"HTTP={code} | HataDetayı={type(exc).__name__}: {exc}"
+                    f"HTTP={code} | HataDetayı={type(exc).__name__}: {detail[:500]}"
                 )
                 if not allow_fallback:
                     raise GeminiServiceError(

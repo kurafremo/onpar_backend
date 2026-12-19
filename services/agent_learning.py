@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional
 
+from sqlalchemy import String, cast, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,6 +28,8 @@ from models import to_decimal
 from services.web_evidence import BLOCK_COOLDOWN_SEC, host_of
 
 AGENT_PRICING = "PRICING"
+AGENT_INVOICE = "INVOICE_PARSER"
+MAX_FEW_SHOT = 3
 DEFAULT_SCORE = 50.0
 
 # Bir taramada domain başına tek sonuç yazılır.
@@ -216,3 +219,95 @@ def record_price_decisions(db: Session, decisions: List[PriceDecision], user_id:
         row.rejected_count += tally[domain][1]
         _rescore(row)
     db.flush()
+
+
+# ---------------------------------------------------------------------------
+# Fatura okuma hafızası (INVOICE_PARSER)
+# ---------------------------------------------------------------------------
+# Modelin okuduğu alanlar; ürün eşleşmesi (part_id) okuma değil eşleştirme kararıdır, few-shot'a girmez.
+INVOICE_READ_FIELDS = ("pack_multiplier", "vat_rate", "discount_rates", "quantity", "unit_price")
+
+
+@dataclass
+class InvoiceLineDecision:
+    """Bir fatura satırı hakkındaki karar. ai_output None: satırı kullanıcı elle ekledi."""
+    ref: str  # fatura ID
+    ai_output: Optional[Dict[str, Any]]
+    final: Dict[str, Any]
+    rejected: bool = False
+
+
+def record_invoice_decisions(
+    db: Session, supplier_id: Optional[int], decisions: List[InvoiceLineDecision], user_id: Optional[int]
+) -> None:
+    """Her fatura satırı için bir agent_feedback_logs kaydı yazar."""
+    now = _now()
+    for d in decisions:
+        ai = d.ai_output or {}
+        corrected: List[str] = []
+        if not d.rejected:
+            corrected = [f for f in INVOICE_READ_FIELDS if d.ai_output and ai.get(f) != d.final.get(f)]
+            # Ürün bulunamayıp "yeni ürün" açılması düzeltme değildir.
+            if ai.get("part_id") != d.final.get("part_id") and not (
+                d.final.get("action") == "NEW" and ai.get("part_id") is None
+            ):
+                corrected.append("part_id")
+        error_type = None
+        if d.ai_output is None:
+            error_type = "MISSED_LINE"
+        elif "part_id" in corrected:
+            error_type = "WRONG_MATCH" if ai.get("part_id") else "NO_MATCH"
+        elif corrected:
+            error_type = "WRONG_FIELD"
+        was_corrected = not d.rejected and (bool(corrected) or d.ai_output is None)
+        db.add(models.AgentFeedbackLog(
+            agent_name=AGENT_INVOICE,
+            input_ref=d.ref,
+            supplier_id=supplier_id,
+            raw_ai_output=d.ai_output,
+            user_final_output={**d.final, "corrected_fields": corrected},
+            was_corrected=was_corrected,
+            decision="REJECTED" if d.rejected else ("CORRECTED" if was_corrected else "APPROVED"),
+            error_type=error_type,
+            created_by_user_id=user_id,
+            created_at=now,
+        ))
+    db.flush()
+
+
+def recent_invoice_corrections(db: Session, supplier_id: Optional[int], limit: int = MAX_FEW_SHOT) -> List[Dict[str, Any]]:
+    """Aynı tedarikçinin onaylanmış son düzeltmeleri (en fazla 3) - kısa few-shot özeti.
+
+    Geri alınan faturalar hariçtir. Tutar, ünvan, vergi no gibi veriler özete girmez.
+    """
+    if supplier_id is None:
+        return []
+    log = models.AgentFeedbackLog
+    approved = select(cast(models.PurchaseInvoice.id, String)).where(
+        models.PurchaseInvoice.supplier_id == supplier_id, models.PurchaseInvoice.status == "APPROVED"
+    )
+    rows = (
+        db.query(log)
+        .filter(
+            log.agent_name == AGENT_INVOICE, log.supplier_id == supplier_id, log.decision == "CORRECTED",
+            log.was_corrected.is_(True), log.input_ref.in_(approved),
+        )
+        .order_by(log.id.desc())
+        .limit(50)
+        .all()
+    )
+    examples: List[Dict[str, Any]] = []
+    for row in rows:
+        ai, final = row.raw_ai_output or {}, row.user_final_output or {}
+        fields = [f for f in ("pack_multiplier", "vat_rate", "discount_rates") if f in final.get("corrected_fields", [])]
+        if not ai or not fields:
+            continue
+        examples.append({
+            "name": str(ai.get("raw_name") or "")[:80],
+            "unit": ai.get("unit"),
+            "read": {f: ai.get(f) for f in fields},
+            "correct": {f: final.get(f) for f in fields},
+        })
+        if len(examples) >= min(limit, MAX_FEW_SHOT):
+            break
+    return examples
