@@ -17,7 +17,7 @@ api/toros_router.py     /api/toros/* (müşteri, araç, plaka lookup, iş emri, 
 api/customers_router.py / suppliers_router.py / cash_router.py / executive_router.py / ai_router.py ...
 schemas/onpar.py        OnPar Pydantic şemaları (SaleCreate, SaleResponse ...)
 schemas/toros.py        Toros Pydantic şemaları
-services/pdf_generator.py  A4 OnPar satış fişi / cari ekstre PDF (reportlab)
+services/pdf_generator.py  A4 OnPar satış fişi / cari ekstre PDF (reportlab), format_istanbul() (diske yazılmaz)
 services/pdf_service.py    Toros servis formu: fiyatsız müşteri nüshası + patron nüshası (diske yazılmaz)
 tests/                  unittest + FastAPI TestClient, izole in-memory SQLite (StaticPool)
 ```
@@ -42,6 +42,14 @@ Statik yollar (`/api/toros/vehicles/lookup/{plate}`) dinamik yollardan (`/api/to
 - Kasa hareketi her zaman `record_cash_transaction(...)` ile defterlenir.
 - Toros iş emrine PART eklemek stoğu düşer; `TOROS_VIRMAN` satış kaydı tahsilatta otomatik oluşur, elle oluşturma.
 
+## PDF ve sürüm
+
+- Hiçbir PDF `static/` altına yazılmaz: üretici `(dosya adı, bytes)` döner, uç `inline_pdf_response()` ile yanıtlar. Saatler `format_istanbul()`.
+- Toros servis formu iletişim satırı: `TOROS_BUSINESS_ADDRESS` / `_PHONE` / `_WHATSAPP` (boş olan basılmaz).
+- `GET /api/system/version` (auth'suz): `min_client_version` = `.env` `APP_MIN_SUPPORTED_VERSION`. Eski istemciyi KIRAN değişiklikte
+  `settings.API_VERSION` artırılır (Flutter `kSupportedApiVersion`).
+- 500 yanıtına `str(exc)` koyma; beklenmeyen hatayı `main.py` global yakalayıcısına bırak.
+
 ## Şema göçü
 
 Alembic yok. Yeni sütun → `models.py` + `main.py::ensure_database_schema_columns` içindeki `migrations` sözlüğüne
@@ -52,7 +60,7 @@ Alembic yok. Yeni sütun → `models.py` + `main.py::ensure_database_schema_colu
 - Sunucu `.env`: `ENV=production` (docs/redoc/openapi kapanır), `ALLOWED_ORIGINS=https://...` (virgüllü; üretimde `*` yok sayılır).
 - Üretimde başlatma reddi: `SQLALCHEMY_DATABASE_URL` eksik/SQLite (`database.py`) veya `SECRET_KEY` örnek/32 karakterden kısa (`config/settings.py`). Şablon: `.env.example`.
 - 5432 ve 5050 yalnız `127.0.0.1`'e bağlı; pgAdmin için `PGADMIN_BIND_IP` (Tailscale IP). API veritabanına `veritabani:5432` ile bağlanır.
-- Yedek/geri yükleme: `scripts/backup_db.sh`, `scripts/restore_db.sh`, belge `scripts/README.md`.
+- Yedek/geri yükleme: `scripts/backup_db.sh` (veritabanı + `private_uploads/` arşivi), `scripts/restore_db.sh`, belge `scripts/README.md`.
 - `/register` yalnız Patron/Yönetici token'ı ile; boş veritabanında ilk patron `ADMIN_MASTER_KEY` ile açılır.
 - Yeni Gemini/AI ucu → `services/rate_limiter.py` (`ai_limiter` / `bulk_scan_limiter`). Yeni `UploadFile` ucu → `services/upload_security.py::read_validated_upload`.
 - İndirim yazan her uç `enforce_discount_policy` / `enforce_collection_discount` çağırır.
@@ -65,7 +73,8 @@ Alembic yok. Yeni sütun → `models.py` + `main.py::ensure_database_schema_colu
 .venv\Scripts\python.exe -m py_compile api\sales_router.py      # hızlı sözdizimi
 ```
 
-Testler canlı veritabanına dokunmaz; yeni test yazarken `tests/test_toros_crm.py` içindeki `setUp` desenini
+`main` import'u tablo oluşturur ve `.env` içindeki adrese bağlanır: `main` kullanan her test dosyası, model import'undan ÖNCE
+`os.environ.setdefault("SQLALCHEMY_DATABASE_URL", "sqlite://")` yazmalı. Yeni test yazarken `tests/test_toros_crm.py` içindeki `setUp` desenini
 (in-memory SQLite + `app.dependency_overrides[get_db]` + `get_current_user`) kopyala.
 
 ## Dağıtım

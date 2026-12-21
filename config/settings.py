@@ -41,10 +41,21 @@ class Settings:
         "APP_RELEASE_NOTES",
         "Faz 7 Kurumsal Sürüm: Çift Kasa Virman Defteri, Gelişmiş Güvenlik, Açık/Koyu Tema, A4 PDF Önizleme ve Excel Dışa Aktarma.",
     )
+    # İstemci-sunucu sözleşme sürümü. Yalnız eski istemciyi KIRAN bir değişiklikte artırılır
+    # (Flutter karşılığı: app_update_service.dart / kSupportedApiVersion).
+    API_VERSION: int = 1
     APP_DOWNLOAD_URL: str = os.getenv(
         "APP_DOWNLOAD_URL",
         "https://torosoto.com/downloads/OnPar_Toros_ERP_Setup_v4.7.0.exe",
     )
+
+    # --- TOROS SERVİS FORMU İLETİŞİM BİLGİLERİ --- (boş bırakılan alan PDF'te hiç görünmez)
+    TOROS_BUSINESS_ADDRESS: str = os.getenv(
+        "TOROS_BUSINESS_ADDRESS",
+        "Kocasinan Sanayi Sitesi, B1 Blok No: 10, Kocasinan Merkez, Bahçelievler/İstanbul",
+    ).strip()
+    TOROS_BUSINESS_PHONE: str = os.getenv("TOROS_BUSINESS_PHONE", "(0212) 653 26 60").strip()
+    TOROS_BUSINESS_WHATSAPP: str = os.getenv("TOROS_BUSINESS_WHATSAPP", "").strip()
 
     # "production" / "prod": API dokümantasyonu kapanır, CORS yalnız ALLOWED_ORIGINS listesine açılır.
     ENVIRONMENT: str = (os.getenv("ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()

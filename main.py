@@ -53,7 +53,6 @@ from api.system_router import system_router
 from api.toros_router import toros_router
 from config.settings import settings
 from database import engine
-from services.pdf_generator import STATIC_PDF_DIR
 from services.scheduler import agent_scheduler
 
 
@@ -160,7 +159,6 @@ def ensure_database_schema_columns(db_engine) -> None:
 
 models.Base.metadata.create_all(bind=engine)
 ensure_database_schema_columns(engine)
-os.makedirs(STATIC_PDF_DIR, exist_ok=True)
 
 
 @asynccontextmanager

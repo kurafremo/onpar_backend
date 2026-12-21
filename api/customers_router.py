@@ -3,11 +3,9 @@ On-Par Enterprise ERP - Customer Cari / Receivables Ledger & Statement PDF Route
 """
 
 from datetime import datetime, timezone
-import os
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 import models
@@ -16,6 +14,7 @@ from api.deps import (
     get_client_ip,
     get_current_user,
     get_or_create_kasa,
+    inline_pdf_response,
     log_audit_trail,
     record_cash_transaction,
     require_admin,
@@ -356,42 +355,27 @@ def get_onpar_customer_statement_pdf(
     customer_id: int,
     response_format: Optional[str] = Query(
         None,
-        description="'url' verilirse statik indirme URL'ini JSON döner, aksi halde doğrudan FileResponse PDF döner.",
+        description="'url' verilirse bu ucun yetki isteyen adresini JSON döner, aksi halde PDF döner.",
     ),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     try:
-        file_path, static_url, _ = generate_onpar_sale_receipt_pdf(
+        filename, pdf = generate_onpar_sale_receipt_pdf(
             db=db,
             customer_id=customer_id,
         )
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Müşteri satış ekstresi PDF oluşturulurken hata: {str(exc)}",
-        )
 
     if response_format and response_format.lower() == "url":
         return {
             "status": "success",
             "customer_id": customer_id,
-            "pdf_url": static_url,
+            "pdf_url": f"/api/customers/{customer_id}/statement-pdf",
         }
 
-    filename = os.path.basename(file_path)
-    return FileResponse(
-        path=file_path,
-        media_type="application/pdf",
-        filename=filename,
-        headers={
-            "Content-Disposition": f"inline; filename={filename}",
-            "X-PDF-Download-URL": static_url,
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-        },
-    )
+    return inline_pdf_response(filename, pdf)
 
 
 @customers_router.put("/api/customers/{customer_id}")

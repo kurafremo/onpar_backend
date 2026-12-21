@@ -515,7 +515,7 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
 
         filename, pdf = generate_toros_work_order_pdf(db=db, work_order_id=88)
 
-        self.assertEqual(filename, "TOROS_MUSTERI_TOROS-2026-0088.pdf")
+        self.assertEqual(filename, "TOROS_MUSTERI_2026-0088.pdf")
         self.assertTrue(pdf.startswith(b"%PDF"))
         self.assertIsNone(wo.invoice_pdf_path)
         db.commit.assert_not_called()
@@ -553,12 +553,10 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
 
         db.query.side_effect = query_side_effect
 
-        file_path, static_url, pdf_buf = generate_onpar_sale_receipt_pdf(db=db, sale_id=501)
-        self.addCleanup(os.remove, file_path)
+        filename, pdf = generate_onpar_sale_receipt_pdf(db=db, sale_id=501)
 
-        self.assertTrue(os.path.exists(file_path))
-        self.assertTrue(static_url.startswith("/static/pdfs/ONPAR_SATIS_FISI_"))
-        self.assertTrue(pdf_buf.getvalue().startswith(b"%PDF"))
+        self.assertEqual(filename, "ONPAR_SATIS_FISI_501.pdf")
+        self.assertTrue(pdf.startswith(b"%PDF"))
 
     # =========================================================================
     # 9. GEMINI MODEL CONFIG & PRICING ENGINE NOT_FOUND REGRESSION TESTS

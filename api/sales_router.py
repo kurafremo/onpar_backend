@@ -4,11 +4,10 @@ On-Par Enterprise ERP - Retail POS Sales, Bulk Basket Sales, Sale Ledger & Recei
 
 from datetime import datetime, timezone
 from decimal import Decimal
-import os
 from typing import Dict, List, Optional
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse
 from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
@@ -20,6 +19,7 @@ from api.deps import (
     display_vehicle_plate,
     get_or_create_kasa,
     is_toros_virman_sale,
+    inline_pdf_response,
     log_audit_trail,
     normalize_vehicle_plate,
     record_cash_transaction,
@@ -627,7 +627,7 @@ def get_onpar_sale_receipt_pdf(
     ),
     response_format: Optional[str] = Query(
         None,
-        description="'url' verilirse statik indirme URL'ini JSON döner, aksi halde doğrudan FileResponse PDF döner.",
+        description="'url' verilirse bu ucun yetki isteyen adresini JSON döner, aksi halde PDF döner.",
     ),
     show_discount: Optional[bool] = Query(
         None, description="Belgede İskonto Satırını Göster (boş = ayar varsayılanı)"
@@ -645,7 +645,7 @@ def get_onpar_sale_receipt_pdf(
             parsed_ids = None
 
     try:
-        file_path, static_url, _ = generate_onpar_sale_receipt_pdf(
+        filename, pdf = generate_onpar_sale_receipt_pdf(
             db=db,
             sale_id=sale_id if not parsed_ids else None,
             sale_ids=parsed_ids,
@@ -653,25 +653,17 @@ def get_onpar_sale_receipt_pdf(
         )
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500, detail=f"Satış fişi PDF oluşturulurken hata: {str(exc)}"
-        )
 
     if response_format and response_format.lower() == "url":
-        return {"status": "success", "sale_id": sale_id, "pdf_url": static_url}
+        params = {}
+        if parsed_ids:
+            params["sale_ids"] = ",".join(map(str, parsed_ids))
+        if show_discount is not None:
+            params["show_discount"] = str(show_discount).lower()
+        url = f"/api/sales/{sale_id}/receipt-pdf" + (f"?{urlencode(params)}" if params else "")
+        return {"status": "success", "sale_id": sale_id, "pdf_url": url}
 
-    filename = os.path.basename(file_path)
-    return FileResponse(
-        path=file_path,
-        media_type="application/pdf",
-        filename=filename,
-        headers={
-            "Content-Disposition": f"inline; filename={filename}",
-            "X-PDF-Download-URL": static_url,
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-        },
-    )
+    return inline_pdf_response(filename, pdf)
 
 
 @sales_router.put("/sales/{sale_id}", response_model=SaleResponse)

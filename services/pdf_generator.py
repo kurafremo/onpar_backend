@@ -4,14 +4,16 @@ Clean Architecture & SOLID uyumlu, Decimal (Numeric(10, 2)) finansal hassasiyetl
 
 ONPAR YEDEK PARÇA SATIŞ FİŞİ / CARİ EKSTRE (Sales Receipt & Customer Statement PDF Dökümü)
 Toros servis formu (müşteri / patron nüshası): services/pdf_service.py
+
+PDF diske YAZILMAZ; bayt olarak döner. Saatler Europe/Istanbul.
 """
 
 import io
-import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 from typing import List, Optional, Tuple
 from xml.sax.saxutils import escape as _xml_escape
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 def _esc(val: object) -> str:
@@ -39,10 +41,24 @@ import models
 from models import to_decimal
 from services.pdf_fonts import register_unicode_fonts
 
-# Statik PDF kayıt dizini
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STATIC_PDF_DIR = os.path.join(BASE_DIR, "static", "pdfs")
-os.makedirs(STATIC_PDF_DIR, exist_ok=True)
+
+def _load_istanbul_tz() -> tzinfo:
+    try:
+        return ZoneInfo("Europe/Istanbul")
+    except ZoneInfoNotFoundError:  # tzdata kurulu değil; Türkiye 2016'dan beri sabit UTC+3
+        return timezone(timedelta(hours=3))
+
+
+ISTANBUL_TZ = _load_istanbul_tz()
+
+
+def format_istanbul(value: Optional[datetime]) -> str:
+    """Saat dilimsiz değerler UTC sayılır (SQLite saat dilimini saklamaz)."""
+    if value is None:
+        return ""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(ISTANBUL_TZ).strftime("%d.%m.%Y %H:%M")
 
 
 def _register_turkish_fonts() -> Tuple[str, str, str]:
@@ -149,6 +165,14 @@ def _build_corporate_styles():
             leading=11,
             textColor=colors.white,
         ),
+        "contact": ParagraphStyle(
+            "ERPContact",
+            parent=styles["Normal"],
+            fontName=font_reg,
+            fontSize=8,
+            leading=10,
+            textColor=colors.HexColor("#475569"),
+        ),
         "note": ParagraphStyle(
             "ERPNote",
             parent=styles["Normal"],
@@ -197,7 +221,7 @@ def build_onpar_sales_receipt_pdf_bytes(
     st = _build_corporate_styles()
     story = []
 
-    now_str = datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M")
+    now_str = format_istanbul(datetime.now(timezone.utc))
     if not receipt_title_no:
         if sales and len(sales) == 1:
             receipt_title_no = f"FIS-{sales[0].id:05d}"
@@ -345,7 +369,7 @@ def build_onpar_sales_receipt_pdf_bytes(
     credit_total_dec = Decimal("0.00")
 
     for idx, s in enumerate(sales, 1):
-        sale_dt = (s.sale_date or datetime.now(timezone.utc)).strftime("%d.%m.%Y %H:%M")
+        sale_dt = format_istanbul(s.sale_date or datetime.now(timezone.utc))
         part_label = s.part_name
         if s.spare_part and s.spare_part.oem_code:
             part_label = f"{part_label} (OEM: {s.spare_part.oem_code})"
@@ -496,10 +520,10 @@ def generate_onpar_sale_receipt_pdf(
     sale_ids: Optional[List[int]] = None,
     customer_id: Optional[int] = None,
     show_discount: Optional[bool] = None,
-) -> Tuple[str, str, io.BytesIO]:
+) -> Tuple[str, bytes]:
     """
-    OnPar Yedek Parça Satış Fişi veya Müşteri Açık Hesap Satış Ekstresi PDF'ini üretir,
-    statik klasöre kaydeder ve (dosya_yolu, statik_url, byte_buffer) döner.
+    OnPar Yedek Parça Satış Fişi veya Müşteri Açık Hesap Satış Ekstresi PDF'ini üretir ve
+    (dosya adı, PDF) döner. Yetki kontrolü çağıran uca aittir.
     """
     customer = None
     sales: List[models.SaleRecord] = []
@@ -563,11 +587,4 @@ def generate_onpar_sale_receipt_pdf(
         receipt_title_no=receipt_no,
         show_discount=show_discount,
     )
-    file_path = os.path.join(STATIC_PDF_DIR, filename)
-    static_url = f"/static/pdfs/{filename}"
-
-    with open(file_path, "wb") as f:
-        f.write(pdf_buffer.getvalue())
-
-    pdf_buffer.seek(0)
-    return file_path, static_url, pdf_buffer
+    return filename, pdf_buffer.getvalue()

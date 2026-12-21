@@ -10,7 +10,7 @@ import logging
 import re
 from typing import Any, Optional
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -441,7 +441,7 @@ def get_current_user(
 ) -> models.User:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Oturum sureniz doldu veya gecersiz kimlik bilgisi.",
+        detail="Oturum süreniz doldu veya kimlik bilgisi geçersiz. Lütfen tekrar giriş yapın.",
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
@@ -561,10 +561,23 @@ def enforce_collection_discount(db: Session, user: Any, amount: Decimal, discoun
         )
 
 
+def inline_pdf_response(filename: str, pdf: bytes) -> Response:
+    """PDF'i diske yazmadan, önbelleğe alınmayacak şekilde döner."""
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
+    )
+
+
 def require_admin(current_user: models.User = Depends(get_current_user)) -> models.User:
     if not is_manager_or_owner(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bu islemi gerceklestirmek icin Patron/Yonetici yetkisine sahip olmalisiniz.",
+            detail="Bu işlem için Patron/Yönetici yetkisi gerekir.",
         )
     return current_user

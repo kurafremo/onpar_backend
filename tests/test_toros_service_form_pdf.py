@@ -25,12 +25,15 @@ BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
+# Test, .env içindeki gerçek veritabanı adresine asla bağlanmasın (main import'u tablo oluşturur)
+os.environ.setdefault("SQLALCHEMY_DATABASE_URL", "sqlite://")
+
 import models
 from api.deps import get_current_user
 from api.toros_router import toros_router
 from database import Base, get_db
 from schemas.toros import WorkOrderStatus
-from services import pdf_service
+from services import pdf_generator, pdf_service
 
 # Müşteri nüshasında HİÇBİR koşulda geçmemesi gerekenler
 FORBIDDEN_FOR_CUSTOMER = (
@@ -300,7 +303,7 @@ class TestDelivery(TorosServiceFormTestCase):
         before = _static_files()
         self._login(self.admin)
         for variant, name in (
-            ("customer", "TOROS_MUSTERI_TOROS-2026-0088.pdf"), ("owner", "TOROS_PATRON_TOROS-2026-0088.pdf"),
+            ("customer", "TOROS_MUSTERI_2026-0088.pdf"), ("owner", "TOROS_PATRON_2026-0088.pdf"),
         ):
             res = self._get(variant=variant)
             self.assertEqual(res.headers["content-type"], "application/pdf")
@@ -316,6 +319,30 @@ class TestDelivery(TorosServiceFormTestCase):
         url = self._get(response_format="url").json()["pdf_url"]
         self.assertNotIn("static", url)
         self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_file_name_never_repeats_toros_and_form_keeps_full_number(self):
+        name = pdf_service.service_form_filename
+        self.assertEqual(name("customer", "TOROS_2026-0088"), "TOROS_MUSTERI_2026-0088.pdf")
+        self.assertEqual(name("owner", "WO-15"), "TOROS_PATRON_WO-15.pdf")
+        self.assertEqual(name("customer", "TOROS-"), "TOROS_MUSTERI_TOROS-.pdf")
+        self.assertIn("İş Emri No: TOROS-2026-0088", self._customer_text())
+        self.assertIn("İş Emri No: TOROS-2026-0088", self._owner_text())
+
+    def test_contact_details_on_both_copies_and_blank_fields_hidden(self):
+        address = "Kocasinan Sanayi Sitesi, B1 Blok No: 10, Kocasinan Merkez, Bahçelievler/İstanbul"
+        contact = {"TOROS_BUSINESS_ADDRESS": address, "TOROS_BUSINESS_PHONE": "(0212) 653 26 60"}
+        with patch.multiple(pdf_service.settings, **contact, TOROS_BUSINESS_WHATSAPP=""):
+            for text in (self._customer_text(), self._owner_text()):
+                self.assertIn(f"{address} | Tel: (0212) 653 26 60", text)
+                self.assertNotIn("WhatsApp", text)
+                self.assertNotIn("26 60 |", text)
+            self.assertNoForbidden(self._customer_text())
+        with patch.multiple(pdf_service.settings, **contact, TOROS_BUSINESS_WHATSAPP="0532 000 00 00"):
+            for text in (self._customer_text(), self._owner_text()):
+                self.assertIn("| WhatsApp: 0532 000 00 00", text)
+        blank = dict.fromkeys([*contact, "TOROS_BUSINESS_WHATSAPP"], "")
+        with patch.multiple(pdf_service.settings, **blank):
+            self.assertNotIn("Tel:", self._customer_text())
 
     def test_unknown_variant_and_missing_or_archived_order(self):
         self._login(self.admin)
@@ -340,8 +367,8 @@ class TestFormatting(unittest.TestCase):
         self.assertEqual(pdf_service.format_istanbul(aware.replace(tzinfo=None)), "01.07.2026 12:35")
 
     def test_istanbul_time_without_tzdata(self):
-        with patch.object(pdf_service, "ZoneInfo", side_effect=pdf_service.ZoneInfoNotFoundError("yok")):
-            tz = pdf_service._load_istanbul_tz()
+        with patch.object(pdf_generator, "ZoneInfo", side_effect=pdf_generator.ZoneInfoNotFoundError("yok")):
+            tz = pdf_generator._load_istanbul_tz()
         self.assertEqual(datetime(2026, 12, 19, 9, 35, tzinfo=timezone.utc).astimezone(tz).hour, 12)
 
     def test_quantity_is_readable(self):

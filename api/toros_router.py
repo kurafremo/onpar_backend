@@ -6,13 +6,13 @@ Profesyonel Araç Kabul, Atomik Stok İç Talep, Toros Tahsilat & Çift Kasa Vir
 """
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Query
-from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_
 from typing import List, Literal, Optional
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
+import logging
 
 import models
 from models import to_decimal
@@ -22,6 +22,7 @@ from api.deps import (
     get_current_user,
     get_or_create_kasa,
     record_cash_transaction,
+    inline_pdf_response,
     require_admin,
     is_manager_or_owner,
     enforce_collection_discount,
@@ -71,6 +72,8 @@ from services.pdf_service import WorkOrderNotFound, generate_toros_work_order_pd
 from services.notification_service import send_b2b_push_notification
 from services.pricing_engine import process_cross_company_payment
 from services.erp_finance import compute_discount, compute_line_total, split_payment
+
+logger = logging.getLogger("on_par_api.toros")
 
 toros_router = APIRouter(tags=["Toros Tamirhane / Servis CRM & ERP"])
 
@@ -3224,15 +3227,7 @@ def get_work_order_invoice_pdf(
         url = f"/api/toros/work-orders/{work_order_id}/pdf?variant={variant}"
         return {"status": "success", "work_order_id": work_order_id, "pdf_url": url}
 
-    return Response(
-        content=pdf,
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": f'inline; filename="{filename}"',
-            "Access-Control-Expose-Headers": "Content-Disposition",
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-        },
-    )
+    return inline_pdf_response(filename, pdf)
 
 
 # ==============================================================================
@@ -3349,10 +3344,12 @@ def collect_cross_company_payment(
         return CrossCompanyPaymentResponse(**result)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
-    except Exception as exc:
+    except Exception:
+        db.rollback()
+        logger.exception("Çift kasa virman hatası")
         raise HTTPException(
             status_code=500,
-            detail=f"Çift kasa virman işlemi sırasında hata oluştu: {str(exc)}",
+            detail="Çift kasa virman işlemi tamamlanamadı. Tekrar denemeden önce kasa hareketlerini kontrol edin.",
         )
 
 

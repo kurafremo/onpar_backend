@@ -6,3 +6,4 @@ TOROS_SERVIS_FORMU_*.pdf
 *.dump
 *.dump.enc
 private_uploads/
+onpar_private_uploads_*.tar.gz*

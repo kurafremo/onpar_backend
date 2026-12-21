@@ -9,10 +9,8 @@ PDF diske YAZILMAZ; bayt olarak döner.
 
 import io
 import re
-from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Callable, List, Optional, Tuple
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -23,6 +21,7 @@ from sqlalchemy.orm import Session
 
 import models
 from api.deps import display_vehicle_plate
+from config.settings import settings
 from models import to_decimal
 from schemas.toros import (
     TorosCustomerForm,
@@ -31,7 +30,7 @@ from schemas.toros import (
     TorosOwnerForm,
     TorosOwnerFormItem,
 )
-from services.pdf_generator import _build_corporate_styles, _esc, format_decimal_currency
+from services.pdf_generator import _build_corporate_styles, _esc, format_decimal_currency, format_istanbul
 
 VARIANT_CUSTOMER = "customer"
 VARIANT_OWNER = "owner"
@@ -89,25 +88,6 @@ class WorkOrderNotFound(Exception):
 
 
 # ------------------------------------------------------------------ biçimlendirme
-
-def _load_istanbul_tz() -> tzinfo:
-    try:
-        return ZoneInfo("Europe/Istanbul")
-    except ZoneInfoNotFoundError:  # tzdata kurulu değil; Türkiye 2016'dan beri sabit UTC+3
-        return timezone(timedelta(hours=3))
-
-
-ISTANBUL_TZ = _load_istanbul_tz()
-
-
-def format_istanbul(value: Optional[datetime]) -> str:
-    """Saat dilimsiz değerler UTC sayılır (SQLite saat dilimini saklamaz)."""
-    if value is None:
-        return ""
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(ISTANBUL_TZ).strftime("%d.%m.%Y %H:%M")
-
 
 def status_label(status: Optional[str]) -> str:
     return STATUS_LABELS.get((status or "").upper(), "Belirtilmedi")
@@ -379,6 +359,17 @@ def _box(rows, widths, background, border) -> Table:
     return table
 
 
+def _contact_line() -> str:
+    """Adres ve telefonlar; boş olanlar etiketi ve ayracıyla birlikte atlanır."""
+    whatsapp = settings.TOROS_BUSINESS_WHATSAPP.strip()
+    phone = settings.TOROS_BUSINESS_PHONE.strip()
+    return " | ".join(filter(None, (
+        settings.TOROS_BUSINESS_ADDRESS.strip(),
+        f"Tel: {phone}" if phone else "",
+        f"WhatsApp: {whatsapp}" if whatsapp else "",
+    )))
+
+
 def _header(form: TorosFormBase, st: dict) -> list:
     dates = f"Kabul: {form.opened_at or '-'}"
     if form.closed_at:
@@ -401,8 +392,10 @@ def _header(form: TorosFormBase, st: dict) -> list:
         ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
         ("TOPPADDING", (0, 0), (-1, -1), 0),
     ]))
+    contact = _contact_line()
     return [
         table,
+        *([Paragraph(_esc(contact), st["contact"])] if contact else []),
         Spacer(1, 2 * mm),
         HRFlowable(width="100%", thickness=1.5, color=st["orange"], spaceBefore=0, spaceAfter=4 * mm),
     ]
@@ -618,6 +611,13 @@ def render_owner_pdf(form: TorosOwnerForm) -> bytes:
 
 # ------------------------------------------------------------------ uç nokta girişi
 
+def service_form_filename(variant: str, order_number: str) -> str:
+    """TOROS-2026-0088 -> TOROS_MUSTERI_2026-0088.pdf (dosya adında ikinci TOROS tekrarlanmaz)."""
+    safe_no = re.sub(r"[^A-Za-z0-9_-]", "_", order_number)
+    short_no = re.sub(r"^TOROS[-_]+", "", safe_no, flags=re.I) or safe_no
+    return f"{_FILE_PREFIX[variant]}_{short_no}.pdf"
+
+
 def generate_toros_work_order_pdf(
     db: Session, work_order_id: int, variant: str = VARIANT_CUSTOMER
 ) -> Tuple[str, bytes]:
@@ -629,5 +629,4 @@ def generate_toros_work_order_pdf(
         pdf = render_owner_pdf(build_owner_form(db, wo))
     else:
         pdf = render_customer_pdf(build_customer_form(wo))
-    safe_no = re.sub(r"[^A-Za-z0-9_-]", "_", wo.order_number or str(wo.id))
-    return f"{_FILE_PREFIX[variant]}_{safe_no}.pdf", pdf
+    return service_form_filename(variant, wo.order_number or str(wo.id)), pdf

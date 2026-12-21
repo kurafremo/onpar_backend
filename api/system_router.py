@@ -31,6 +31,22 @@ def get_app_version_info():
     }
 
 
+@system_router.get("/api/system/version")
+@system_router.get("/api/system/version/")
+@system_router.get("/system/version")
+@system_router.get("/system/version/")
+def get_system_version():
+    """İstemci-sunucu uyumluluk ucu. Auth istemez; ortam, model veya altyapı bilgisi döndürmez."""
+    return {
+        "server_version": settings.VERSION,
+        "api_version": settings.API_VERSION,
+        "min_client_version": settings.APP_MIN_SUPPORTED_VERSION,
+        "latest_client_version": settings.APP_LATEST_VERSION,
+        "release_notes": settings.APP_RELEASE_NOTES,
+        "download_url": settings.APP_DOWNLOAD_URL,
+    }
+
+
 @system_router.get("/health")
 @system_router.get("/health/")
 @system_router.get("/api/health")
