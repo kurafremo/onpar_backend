@@ -7,6 +7,7 @@ Akıllı Plaka Lookup, Plaka Servis Geçmişi & Profesyonel Araç Kabul Şemalar
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Optional, List
 from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 
 
@@ -742,3 +743,88 @@ class WorkOrderPartTransferResponse(BaseModel):
     transferred_cost_total: float
     grand_total: float
     items: List[WorkOrderItemResponse]
+
+
+# ==============================================================================
+# SERVİS FORMU PDF VERİSİ
+# Müşteri nüshası TorosCustomerForm'dan üretilir. Bu şemada bilerek hiçbir tutar, maliyet veya
+# ödeme alanı yoktur (extra="forbid"); fiyat bilgisi PDF katmanına hiç ulaşamaz.
+# ==============================================================================
+
+class TorosFormBase(BaseModel):
+    """İki nüshada ortak, basılmaya hazır metinler. Boş değer = satır basılmaz."""
+    model_config = ConfigDict(extra="forbid")
+
+    order_number: str
+    status: str
+    opened_at: str
+    closed_at: str = ""
+    customer_name: str
+    customer_type: str = ""
+    phone: str = ""
+    tax_info: str = ""
+    delivered_by: str = ""
+    plate: str
+    is_urgent: bool = False
+    vehicle: str = ""
+    vin: str = ""
+    km: str = "-"
+    fuel_type: str = ""
+    color: str = ""
+    fuel_level: str = ""
+    service_type: str = ""
+    mechanic: str = ""
+    next_service_km: str = ""
+    complaints: str = ""
+    intake_notes: str = ""
+    diagnosis: str = ""
+
+
+class TorosCustomerFormItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    description: str
+    quantity: str
+    note: str
+
+
+class TorosCustomerForm(TorosFormBase):
+    items: List[TorosCustomerFormItem] = []
+
+
+class TorosOwnerFormItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_part: bool
+    kind: str
+    description: str
+    quantity: str
+    unit_cost: Optional[Decimal] = None      # None: alış maliyeti kayıtlı değil
+    unit_price: Decimal
+    total_price: Decimal
+    total_cost: Optional[Decimal] = None
+
+
+class TorosOwnerForm(TorosFormBase):
+    items: List[TorosOwnerFormItem] = []
+    parts_total: Decimal
+    labor_total: Decimal
+    discount_amount: Decimal                 # negatif = ek ücret
+    grand_total: Decimal
+    parts_cost: Decimal
+    missing_cost_count: int = 0
+    gross_profit: Decimal
+    margin_percent: Optional[Decimal] = None
+    payment_status: str
+    payment_method: str = ""
+    paid_amount: Decimal
+    toros_kasa_paid_amount: Decimal
+    onpar_kasa_paid_amount: Decimal
+    remaining_amount: Decimal
+    credit_amount: Decimal                   # cariye yazılı kalan (veresiye)
+    virman_lines: List[str] = []
+    uses_onpar_stock: bool = False
+    created_by: str = ""
+    updated_by: str = ""
+    closed_by: str = ""

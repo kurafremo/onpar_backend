@@ -3,8 +3,7 @@ PDF Türkçe Karakter (İ, ı, Ş, ş, Ğ, ğ, ₺) ve Gömülü Unicode TTF Tes
 
 Canlı Linux Docker'da `TOROS_SERVIS_FORMU_*.pdf` içinde Türkçe harfler siyah kare (■) çıkıyordu:
 ReportLab sistemde TTF bulamayınca Helvetica'ya (Type1, Türkçe glifsiz) düşüyordu.
-Bu testler tüm backend PDF'lerinin (Toros Servis Formu, OnPar Satış Fişi, Cari Ekstre,
-İş Emri Faturası) Türkçe test metniyle üretildiğini ve PDF'e TrueType font gömüldüğünü,
+Bu testler tüm backend PDF'lerinin (Toros müşteri/patron formu, OnPar Satış Fişi, Cari Ekstre) Türkçe test metniyle üretildiğini ve PDF'e TrueType font gömüldüğünü,
 hiçbir yerde Helvetica kullanılmadığını doğrular.
 
 Çalıştırma: python -m unittest tests.test_pdf_turkish_fonts -v
@@ -30,10 +29,9 @@ from database import Base
 from services import pdf_fonts
 from services.pdf_generator import (
     build_onpar_sales_receipt_pdf_bytes,
-    build_toros_work_order_pdf_bytes,
     format_decimal_currency,
 )
-from services.pdf_service import generate_work_order_invoice_pdf
+from services.pdf_service import build_customer_form, build_owner_form, render_customer_pdf, render_owner_pdf
 
 TR_TEXT = "ŞĞÜİÖÇ şğüiöç ₺"
 
@@ -188,8 +186,8 @@ class TestPdfTurkishFonts(unittest.TestCase):
         self.assertEqual(helvetica, [], f"{label}: Helvetica kullanılmış -> {helvetica}")
 
     def test_toros_service_form_pdf_embeds_unicode_ttf(self):
-        pdf = build_toros_work_order_pdf_bytes(self.work_order).getvalue()
-        self._assert_pdf_uses_embedded_ttf(pdf, "Toros Servis Formu")
+        pdf = render_customer_pdf(build_customer_form(self.work_order))
+        self._assert_pdf_uses_embedded_ttf(pdf, "Toros Servis Formu (müşteri)")
 
     def test_onpar_sales_receipt_pdf_embeds_unicode_ttf(self):
         pdf = build_onpar_sales_receipt_pdf_bytes([self.sale]).getvalue()
@@ -201,13 +199,13 @@ class TestPdfTurkishFonts(unittest.TestCase):
         ).getvalue()
         self._assert_pdf_uses_embedded_ttf(pdf, "Cari Ekstre")
 
-    def test_legacy_work_order_invoice_pdf_embeds_unicode_ttf(self):
-        pdf = generate_work_order_invoice_pdf(self.work_order).getvalue()
-        self._assert_pdf_uses_embedded_ttf(pdf, "İş Emri Faturası (pdf_service)")
+    def test_toros_owner_form_pdf_embeds_unicode_ttf(self):
+        pdf = render_owner_pdf(build_owner_form(self.db, self.work_order))
+        self._assert_pdf_uses_embedded_ttf(pdf, "Toros Servis Formu (patron)")
 
     def test_turkish_text_survives_in_pdf_text_layer(self):
         """Gömülü fontun ToUnicode haritası Türkçe harfleri içermeli (kopyala-yapıştır/arama)."""
-        pdf = build_toros_work_order_pdf_bytes(self.work_order).getvalue()
+        pdf = render_owner_pdf(build_owner_form(self.db, self.work_order))
         cmap_text = b""
         for match in re.finditer(rb"stream\r?\n", pdf):
             raw = pdf[match.end():]

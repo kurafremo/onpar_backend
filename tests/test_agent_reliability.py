@@ -27,10 +27,8 @@ from api.toros_router import (
     recalculate_work_order_totals,
     add_work_order_item
 )
-from services.pdf_generator import (
-    generate_toros_work_order_pdf,
-    generate_onpar_sale_receipt_pdf
-)
+from services.pdf_generator import generate_onpar_sale_receipt_pdf
+from services.pdf_service import generate_toros_work_order_pdf
 from schemas.toros import CrossCompanyPaymentCreate, WorkOrderItemCreate, WorkOrderItemType
 from sqlalchemy import Numeric
 from decimal import Decimal
@@ -470,7 +468,7 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
     # =========================================================================
 
     def test_generate_toros_work_order_pdf_creates_valid_pdf_file(self):
-        """TOROS TAMİRHANE SERVİS FORMU PDF'i üretilmeli ve statik dosya yoluna kaydedilmelidir."""
+        """TOROS TAMİRHANE SERVİS FORMU PDF'i diske yazılmadan bayt olarak üretilmelidir."""
         customer = models.Customer(id=10, name="Mehmet Yılmaz", phone="05551234567", onpar_balance=Decimal("1200.00"))
         vehicle = models.TorosVehicle(id=5, plate="34ABC123", brand="Renault", model="Megane IV", year=2022, last_km=85000)
         wo = models.WorkOrder(
@@ -515,13 +513,12 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
         db = MagicMock()
         db.query().filter().first.return_value = wo
 
-        file_path, static_url, pdf_buf = generate_toros_work_order_pdf(db=db, work_order_id=88)
-        self.addCleanup(os.remove, file_path)
+        filename, pdf = generate_toros_work_order_pdf(db=db, work_order_id=88)
 
-        self.assertTrue(os.path.exists(file_path))
-        self.assertTrue(static_url.startswith("/static/pdfs/TOROS_SERVIS_FORMU_"))
-        self.assertTrue(pdf_buf.getvalue().startswith(b"%PDF"))
-        self.assertEqual(wo.invoice_pdf_path, static_url)
+        self.assertEqual(filename, "TOROS_MUSTERI_TOROS-2026-0088.pdf")
+        self.assertTrue(pdf.startswith(b"%PDF"))
+        self.assertIsNone(wo.invoice_pdf_path)
+        db.commit.assert_not_called()
 
     def test_generate_onpar_sale_receipt_pdf_creates_valid_pdf_file(self):
         """ONPAR YEDEK PARÇA SATIŞ FİŞİ PDF'i Decimal(10,2) hassasiyetle üretilmelidir."""

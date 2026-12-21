@@ -23,7 +23,7 @@ import models
 from database import Base, get_db
 from api.deps import get_current_user
 from api.toros_router import toros_router
-from services.pdf_generator import build_toros_work_order_pdf_bytes
+from services.pdf_service import build_customer_form, render_customer_pdf
 
 
 class TestTorosServiceCRM(unittest.TestCase):
@@ -174,8 +174,7 @@ class TestTorosServiceCRM(unittest.TestCase):
         db = self.SessionLocal()
         try:
             wo = db.query(models.WorkOrder).filter(models.WorkOrder.id == wo_id).first()
-            pdf_buf = build_toros_work_order_pdf_bytes(wo)
-            self.assertGreater(len(pdf_buf.getvalue()), 500)
+            self.assertTrue(render_customer_pdf(build_customer_form(wo)).startswith(b"%PDF"))
         finally:
             db.close()
 

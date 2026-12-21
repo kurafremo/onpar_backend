@@ -6,10 +6,10 @@ Profesyonel Araç Kabul, Atomik Stok İç Talep, Toros Tahsilat & Çift Kasa Vir
 """
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_
-from typing import List, Optional
+from typing import List, Literal, Optional
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -67,7 +67,7 @@ from schemas.toros import (
     WorkOrderPartTransferRequest,
     WorkOrderPartTransferResponse,
 )
-from services.pdf_generator import generate_toros_work_order_pdf
+from services.pdf_service import WorkOrderNotFound, generate_toros_work_order_pdf
 from services.notification_service import send_b2b_push_notification
 from services.pricing_engine import process_cross_company_payment
 from services.erp_finance import compute_discount, compute_line_total, split_payment
@@ -3204,30 +3204,32 @@ def record_work_order_payment(
 @toros_router.get("/toros/work-orders/{work_order_id}/pdf")
 def get_work_order_invoice_pdf(
     work_order_id: int,
-    response_format: Optional[str] = Query(None, description="'url' verilirse statik indirme URL'ini JSON döner."),
-    show_discount: Optional[bool] = Query(None, description="Belgede İskonto Satırını Göster"),
+    variant: Literal["customer", "owner"] = Query(
+        "customer", description="customer: fiyatsız müşteri nüshası; owner: maliyetli patron nüshası (yalnız yönetici)."
+    ),
+    response_format: Optional[str] = Query(None, description="'url' verilirse bu ucun yetki isteyen adresini JSON döner."),
+    show_discount: Optional[bool] = Query(None, description="Etkisiz; eski istemciler gönderdiği için kabul edilir."),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """'TOROS TAMİRHANE SERVİS FORMU' PDF dosyasını üretir ve döner."""
+    """Toros servis formu PDF'ini üretir. Dosya diske yazılmaz, yetki kontrollü bayt yanıtı döner."""
+    if variant == "owner":
+        require_admin(current_user)
     try:
-        file_path, static_url, _ = generate_toros_work_order_pdf(db=db, work_order_id=work_order_id, show_discount=show_discount)
-    except ValueError as ve:
-        raise HTTPException(status_code=404, detail=str(ve))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Servis formu PDF oluşturulurken hata: {str(exc)}")
+        filename, pdf = generate_toros_work_order_pdf(db, work_order_id, variant)
+    except WorkOrderNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
     if response_format and response_format.lower() == "url":
-        return {"status": "success", "work_order_id": work_order_id, "pdf_url": static_url}
+        url = f"/api/toros/work-orders/{work_order_id}/pdf?variant={variant}"
+        return {"status": "success", "work_order_id": work_order_id, "pdf_url": url}
 
-    filename = file_path.split("\\")[-1].split("/")[-1]
-    return FileResponse(
-        path=file_path,
+    return Response(
+        content=pdf,
         media_type="application/pdf",
-        filename=filename,
         headers={
-            "Content-Disposition": f"inline; filename={filename}",
-            "X-PDF-Download-URL": static_url,
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
             "Cache-Control": "no-cache, no-store, must-revalidate",
         },
     )

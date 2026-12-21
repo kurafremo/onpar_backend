@@ -17,7 +17,8 @@ api/toros_router.py     /api/toros/* (müşteri, araç, plaka lookup, iş emri, 
 api/customers_router.py / suppliers_router.py / cash_router.py / executive_router.py / ai_router.py ...
 schemas/onpar.py        OnPar Pydantic şemaları (SaleCreate, SaleResponse ...)
 schemas/toros.py        Toros Pydantic şemaları
-services/pdf_generator.py  A4 satış fişi ve iş emri PDF (reportlab)
+services/pdf_generator.py  A4 OnPar satış fişi / cari ekstre PDF (reportlab)
+services/pdf_service.py    Toros servis formu: fiyatsız müşteri nüshası + patron nüshası (diske yazılmaz)
 tests/                  unittest + FastAPI TestClient, izole in-memory SQLite (StaticPool)
 ```
 

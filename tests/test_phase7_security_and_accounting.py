@@ -26,7 +26,8 @@ from api.pricing_router import pricing_router
 from api.toros_router import toros_router
 from config.settings import settings
 from database import Base, get_db
-from services.pdf_generator import build_onpar_sales_receipt_pdf_bytes, build_toros_work_order_pdf_bytes
+from services.pdf_generator import build_onpar_sales_receipt_pdf_bytes
+from services.pdf_service import build_customer_form, render_customer_pdf
 
 
 class TestPhase7SecurityAndAccounting(unittest.TestCase):
@@ -304,8 +305,8 @@ class TestPhase7SecurityAndAccounting(unittest.TestCase):
                 total_price=Decimal("750.00"),
             )
         ]
-        pdf_wo = build_toros_work_order_pdf_bytes(wo)
-        self.assertTrue(pdf_wo.getvalue().startswith(b"%PDF"))
+        pdf_wo = render_customer_pdf(build_customer_form(wo))
+        self.assertTrue(pdf_wo.startswith(b"%PDF"))
 
         cust = models.Customer(name="Kaya & Demir <Oto>", company_name="K&D Ltd.")
         sale = models.SaleRecord(
