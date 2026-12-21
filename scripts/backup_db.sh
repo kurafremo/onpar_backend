@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# İsteğe bağlı elle PostgreSQL yedeği: pg_dump -Fc, isteğe bağlı AES-256 şifreleme, 14 gün saklama.
+# İsteğe bağlı elle yedek: PostgreSQL (pg_dump -Fc) + private_uploads/ arşivi (tar.gz),
+# isteğe bağlı AES-256 şifreleme, 14 gün saklama.
 # Sunucudaki root akşam yedeğinden bağımsızdır; yalnız kendi klasöründeki dosyaları temizler.
 # Kullanım: scripts/README.md
 set -euo pipefail
@@ -8,6 +9,7 @@ umask 077
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT_DIR/.env}"
 DB_CONTAINER="${DB_CONTAINER:-toros_postgres}"
+API_CONTAINER="${API_CONTAINER:-toros_fastapi}"
 BACKUP_DIR="${BACKUP_DIR:-$HOME/onpar_yedekler}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 
@@ -30,7 +32,8 @@ encrypt() { openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:BACKUP
 decrypt() { openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:BACKUP_PASSPHRASE -in "$1"; }
 check_dump() { docker exec -i "$DB_CONTAINER" pg_restore --list > /dev/null; }
 
-name="onpar_db_$(date +%F_%H%M%S).dump"
+stamp="$(date +%F_%H%M%S)"
+name="onpar_db_$stamp.dump"
 # Yarım kalan yedek bu adla durur ve sonraki çalışmada üzerine yazılır; tamamlanınca asıl adını alır.
 part="$BACKUP_DIR/.yarim_yedek"
 
@@ -51,6 +54,25 @@ fi
 mv "$part" "$BACKUP_DIR/$name"
 log "Tamam: $BACKUP_DIR/$name ($(du -h "$BACKUP_DIR/$name" | cut -f1))"
 
+# Yüklenen belgeler (fatura vb.). Klasörü API konteyneri 0700/root açar; bu yüzden arşiv konteynerin içinden okunur.
+if [ -d "$ROOT_DIR/private_uploads" ]; then
+  uploads="onpar_private_uploads_$stamp.tar.gz"
+  tar_uploads() { docker exec "$API_CONTAINER" tar -C /app -czf - private_uploads; }
+  if [ -n "$BACKUP_PASSPHRASE" ]; then
+    uploads="$uploads.enc"
+    tar_uploads | encrypt > "$part" || die "private_uploads arşivlenemedi ($API_CONTAINER çalışıyor mu?); veritabanı yedeği alındı, eski yedekler silinmedi."
+    decrypt "$part" | tar -tzf - > /dev/null || die "private_uploads arşivi geri açılamadı; eski yedekler silinmedi."
+  else
+    tar_uploads > "$part" || die "private_uploads arşivlenemedi ($API_CONTAINER çalışıyor mu?); veritabanı yedeği alındı, eski yedekler silinmedi."
+    tar -tzf - < "$part" > /dev/null || die "private_uploads arşivi geçerli değil; eski yedekler silinmedi."
+  fi
+  mv "$part" "$BACKUP_DIR/$uploads"
+  log "Tamam: $BACKUP_DIR/$uploads ($(du -h "$BACKUP_DIR/$uploads" | cut -f1))"
+else
+  log "Bilgi: private_uploads klasörü yok; belge arşivi atlandı."
+fi
+
 # Temizlik yalnız başarılı yedekten sonra: yedekleme bozulursa eldeki son yedekler silinmez.
-find "$BACKUP_DIR" -maxdepth 1 -type f \( -name 'onpar_db_*.dump' -o -name 'onpar_db_*.dump.enc' \) \
+find "$BACKUP_DIR" -maxdepth 1 -type f \( -name 'onpar_db_*.dump' -o -name 'onpar_db_*.dump.enc' \
+  -o -name 'onpar_private_uploads_*.tar.gz' -o -name 'onpar_private_uploads_*.tar.gz.enc' \) \
   -mtime "+$((RETENTION_DAYS - 1))" -print -delete | sed 's/^/Eski yedek silindi: /'

@@ -45,18 +45,19 @@ from api.deps import (
 from api.executive_router import executive_router
 from api.parts_router import parts_router
 from api.pricing_router import pricing_router
+from api.purchase_invoices_router import purchase_invoices_router
+from api.sale_price_queue_router import sale_price_queue_router
 from api.sales_router import sales_router
 from api.suppliers_router import suppliers_router
 from api.system_router import system_router
 from api.toros_router import toros_router
 from config.settings import settings
 from database import engine
-from services.pdf_generator import STATIC_PDF_DIR
 from services.scheduler import agent_scheduler
 
 
 def ensure_database_schema_columns(db_engine) -> None:
-    """Mevcut PostgreSQL / SQLite veritabanlarında eksik sütunları idempotent olarak doğrular ve ekler."""
+    """Mevcut PostgreSQL / SQLite veritabanlarında eksik tablo ve sütunları idempotent olarak doğrular ve ekler."""
     try:
         insp = inspect(db_engine)
         existing_tables = set(insp.get_table_names())
@@ -74,6 +75,24 @@ def ensure_database_schema_columns(db_engine) -> None:
             ],
             "customers": [
                 ("deleted_at", "TIMESTAMP WITH TIME ZONE"),
+            ],
+            "spare_parts": [
+                ("market_reference_price", "NUMERIC(10, 2)"),
+                ("market_reference_at", "TIMESTAMP WITH TIME ZONE"),
+                ("last_purchase_price", "NUMERIC(10, 2)"),
+                ("avg_purchase_cost", "NUMERIC(10, 2)"),
+            ],
+            "supplier_transactions": [
+                ("due_date", "DATE"),
+            ],
+            "pending_price_approvals": [
+                ("confidence_score", "INTEGER"),
+                ("source_name", "VARCHAR(200)"),
+                ("raw_matched_title", "TEXT"),
+                ("vat_included", "BOOLEAN"),
+                ("fetched_at", "TIMESTAMP WITH TIME ZONE"),
+                ("is_outlier", "BOOLEAN DEFAULT FALSE"),
+                ("match_type", "VARCHAR(30)"),
             ],
             "toros_vehicles": [
                 ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"),
@@ -120,13 +139,26 @@ def ensure_database_schema_columns(db_engine) -> None:
                         "ALTER TABLE sale_records ALTER COLUMN payment_method TYPE VARCHAR(50)"
                     )
                 )
+        # Faz 1.5 + Faz 2 + Faz 4 tabloları (varsa dokunulmaz)
+        models.Base.metadata.create_all(
+            bind=db_engine,
+            tables=[
+                models.AgentFeedbackLog.__table__,
+                models.DomainReliability.__table__,
+                models.PurchaseInvoice.__table__,
+                models.PurchaseInvoiceItem.__table__,
+                models.SupplierProductAlias.__table__,
+                models.SalePriceUpdateQueue.__table__,
+                models.VerifiedBarcodeCache.__table__,
+            ],
+            checkfirst=True,
+        )
     except Exception as schema_exc:
         logger.warning(f"Otomatik şema sütun kontrolü uyarısı: {schema_exc}")
 
 
 models.Base.metadata.create_all(bind=engine)
 ensure_database_schema_columns(engine)
-os.makedirs(STATIC_PDF_DIR, exist_ok=True)
 
 
 @asynccontextmanager
@@ -226,6 +258,8 @@ app.include_router(customers_router)
 app.include_router(suppliers_router)
 app.include_router(cash_router)
 app.include_router(pricing_router)
+app.include_router(purchase_invoices_router)
+app.include_router(sale_price_queue_router)
 app.include_router(toros_router)
 app.include_router(ai_router)
 app.include_router(executive_router)

@@ -509,7 +509,7 @@ def gemini_grounded_json(
         tool = genai_types.Tool(google_search=genai_types.GoogleSearch())
         config = genai_types.GenerateContentConfig(tools=[tool], temperature=0.1)
     except Exception as exc:
-        logger.warning(f"[{context_tag}] Gemini istemcisi kurulamadı: {exc}")
+        logger.warning(f"[{context_tag}] Gemini istemcisi kurulamadı: {type(exc).__name__}")
         return None, [], None
 
     for model_name in build_gemini_model_chain()[:4]:
@@ -530,7 +530,7 @@ def gemini_grounded_json(
             if parsed is not None:
                 return parsed, sources, model_name
         except Exception as exc:
-            logger.info(f"[{context_tag}] Grounding modeli '{model_name}' başarısız: {type(exc).__name__}: {exc}")
+            logger.info(f"[{context_tag}] Grounding modeli '{model_name}' başarısız: {type(exc).__name__}: {str(exc).replace(key, '***')[:300]}")
             continue
     return None, [], None
 

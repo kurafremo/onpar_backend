@@ -31,8 +31,8 @@ from database import Base, get_db
 from main import app as main_app
 from services.pdf_generator import (
     build_onpar_sales_receipt_pdf_bytes,
-    build_toros_work_order_pdf_bytes,
 )
+from services.pdf_service import build_owner_form, render_owner_pdf
 
 
 class _DummyGeminiResponse:
@@ -339,8 +339,8 @@ class TestPreReleaseCriticalFixes(unittest.TestCase):
         # PDF çıktıları ödeme/kasa ve virman bilgisiyle hatasız üretilmeli
         with self.SessionLocal() as pdf_db:
             wo_obj = pdf_db.query(models.WorkOrder).filter(models.WorkOrder.id == wo_id).first()
-            wo_pdf = build_toros_work_order_pdf_bytes(wo_obj)
-            self.assertTrue(wo_pdf.getvalue().startswith(b"%PDF"))
+            wo_pdf = render_owner_pdf(build_owner_form(pdf_db, wo_obj))
+            self.assertTrue(wo_pdf.startswith(b"%PDF"))
 
             sale_objs = pdf_db.query(models.SaleRecord).filter(models.SaleRecord.work_order_id == wo_id).all()
             sale_pdf = build_onpar_sales_receipt_pdf_bytes(sale_objs)

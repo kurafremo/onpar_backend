@@ -3,6 +3,7 @@ On-Par Enterprise ERP - Spare Parts, Brands, Categories & Catalog Maintenance Ro
 """
 
 from datetime import datetime, timezone
+import logging
 import re
 import time
 from typing import List, Optional
@@ -21,6 +22,9 @@ from api.deps import (
 )
 from database import get_db
 from schemas.onpar import BrandRenameRequest, SparePartCreate, SparePartResponse
+from services.agent_learning import record_barcode_decision
+
+logger = logging.getLogger("on_par_api.parts_router")
 
 parts_router = APIRouter(tags=["OnPar Yedek Parça & Stok Kataloğu"])
 
@@ -330,7 +334,7 @@ def create_spare_part(
                 status_code=400, detail="Bu barkoda sahip bir parca zaten mevcut."
             )
 
-    part_data = part_in.model_dump()
+    part_data = part_in.model_dump(exclude={"barcode_selection"})
     for text_field in ("barcode", "oem_code", "name", "brand", "category", "location"):
         val = part_data.get(text_field)
         if isinstance(val, str):
@@ -355,9 +359,23 @@ def create_spare_part(
         part_data["model"] = part_data["compatible_vehicles"]
     elif part_data.get("model") and not part_data.get("compatible_vehicles"):
         part_data["compatible_vehicles"] = part_data["model"]
+    if part_data.get("model"):  # sütun 100 karakter; tam liste compatible_vehicles'ta (Text)
+        part_data["model"] = part_data["model"][:100]
 
     new_part = models.SparePart(**part_data)
     db.add(new_part)
+    selection = part_in.barcode_selection
+    if selection is not None:
+        db.flush()
+        try:
+            # Ürünle aynı transaction; öğrenme kaydı başarısız olursa yalnız o geri alınır, ürün kaydedilir.
+            with db.begin_nested():
+                record_barcode_decision(
+                    db, new_part, selection.selected_rank, selection.candidate, selection.resolved_code,
+                    current_user.id, selection.was_corrected,
+                )
+        except Exception as exc:
+            logger.error("[BARCODE_OEM] Geri bildirim yazılamadı: %s", type(exc).__name__)
     db.commit()
     db.refresh(new_part)
 
@@ -399,7 +417,7 @@ def update_spare_part(
             status_code=404, detail="Guncellenecek parca bulunamadi."
         )
 
-    dumped = part_in.model_dump(exclude_unset=True)
+    dumped = part_in.model_dump(exclude_unset=True, exclude={"barcode_selection"})
     supplier_name_val = dumped.pop("supplier_name", None)
     if "supplier_id" not in dumped and supplier_name_val:
         sup = (
@@ -419,6 +437,8 @@ def update_spare_part(
         dumped["model"] = dumped["compatible_vehicles"]
     elif "model" in dumped and not dumped.get("compatible_vehicles"):
         dumped["compatible_vehicles"] = dumped["model"]
+    if dumped.get("model"):
+        dumped["model"] = dumped["model"][:100]
 
     for field, value in dumped.items():
         setattr(db_part, field, value)

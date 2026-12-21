@@ -19,3 +19,4 @@ requests
 anthropic
 reportlab
 ddgs
+pypdf

@@ -13,6 +13,7 @@ from api.deps import get_current_user, require_admin
 from config.settings import settings
 from database import get_db
 from schemas.onpar import DeviceTokenCreate
+from services.agent_learning import agent_metrics
 from services.rate_limiter import bulk_scan_limiter
 from services.scheduler import agent_scheduler
 
@@ -26,6 +27,22 @@ def get_app_version_info():
     return {
         "latest_version": settings.APP_LATEST_VERSION,
         "min_supported_version": settings.APP_MIN_SUPPORTED_VERSION,
+        "release_notes": settings.APP_RELEASE_NOTES,
+        "download_url": settings.APP_DOWNLOAD_URL,
+    }
+
+
+@system_router.get("/api/system/version")
+@system_router.get("/api/system/version/")
+@system_router.get("/system/version")
+@system_router.get("/system/version/")
+def get_system_version():
+    """İstemci-sunucu uyumluluk ucu. Auth istemez; ortam, model veya altyapı bilgisi döndürmez."""
+    return {
+        "server_version": settings.VERSION,
+        "api_version": settings.API_VERSION,
+        "min_client_version": settings.APP_MIN_SUPPORTED_VERSION,
+        "latest_client_version": settings.APP_LATEST_VERSION,
         "release_notes": settings.APP_RELEASE_NOTES,
         "download_url": settings.APP_DOWNLOAD_URL,
     }
@@ -76,6 +93,19 @@ def register_device_token(
         "status": "success",
         "message": "Cihaz bildirimi basariyla kaydedildi.",
     }
+
+
+@system_router.get("/api/admin/agents/metrics")
+@system_router.get("/api/admin/agents/metrics/")
+@system_router.get("/admin/agents/metrics")
+@system_router.get("/admin/agents/metrics/")
+def get_agent_metrics(
+    days: int = Query(7, ge=1, le=90),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    """Ajanların son `days` gündeki isabet, onay ve düzeltme özeti (salt okunur)."""
+    return agent_metrics(db, days)
 
 
 @system_router.get("/api/audit-logs")

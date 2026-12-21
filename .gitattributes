@@ -1,0 +1,2 @@
+# Kabuk betikleri Linux sunucuda çalışır; CRLF satır sonu "bad interpreter" hatası verir.
+*.sh text eol=lf

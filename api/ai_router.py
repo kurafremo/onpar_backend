@@ -309,6 +309,11 @@ def ai_smart_barcode(
     3) Katı doğrulama: barkod asla OEM alanına yazılmaz; kanıt yoksa alanlar null + uyarı.
     Yanıt: {status, model_used, data:{name, brand, model, oem_code, manufacturer_code,
     oem_alternatives, confidence, verified, verification_status, sources, warning, ...}}
+
+    Faz 4 (geriye uyumlu ek alanlar, data içinde):
+      candidates[] (en fazla 5; rank, confidence_score 0-100, source_label, source_url, match_reason, part_name,
+      brand, manufacturer_code, oem_codes[], category, compatible_vehicles[]), existing_part (barkod aktif stokta
+      varsa ürün özeti), barcode_check ({format, is_valid, is_internal, message}), web_searched.
     """
     ai_limiter.hit(f"user:{current_user.id}")
     from services.part_resolver import resolve_part
@@ -322,9 +327,12 @@ def ai_smart_barcode(
             code=payload.barcode,
             hint=payload.prompt_hint,
             api_key=effective_key or None,
+            web_search=payload.web_search,
         )
+        db.commit()  # önbellek hit_count
     except Exception as exc:
-        logger.exception(f"[SMART_BARCODE] Çözümleyici hatası: {exc}")
+        db.rollback()
+        logger.error("[SMART_BARCODE] Çözümleyici hatası: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail=format_turkish_ai_error_message(exc))
     if not effective_key and data.get("verification_status") == "NOT_FOUND":
         data["warning"] = (

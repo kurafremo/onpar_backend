@@ -3,5 +3,10 @@
 *.deb
 *.bak
 __pycache__/
-
 logs/
+ONPAR_SATIS_FISI_*.pdf
+TOROS_SERVIS_FORMU_*.pdf
+*.dump
+*.dump.enc
+private_uploads/
+onpar_private_uploads_*.tar.gz*

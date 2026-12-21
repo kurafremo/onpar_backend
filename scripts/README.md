@@ -20,8 +20,10 @@ ls -lh ~/onpar_yedekler
 ```
 
 - Çıktı: `onpar_db_YYYY-AA-GG_SSDDss.dump.enc` (şifresizse `.dump`).
+- `private_uploads/` (yüklenen faturalar) varsa aynı damgayla `onpar_private_uploads_....tar.gz.enc` (şifresizse
+  `.tar.gz`) olarak arşivlenir; klasör yoksa atlanır. Arşiv API konteynerinin içinden alınır, `toros_fastapi` çalışıyor olmalı.
 - 14 günden eski yedekler, yalnız yeni yedek başarıyla alındıktan sonra silinir.
-- İsteğe bağlı ortam değişkenleri: `BACKUP_DIR`, `RETENTION_DAYS`, `DB_CONTAINER`, `ENV_FILE`.
+- İsteğe bağlı ortam değişkenleri: `BACKUP_DIR`, `RETENTION_DAYS`, `DB_CONTAINER`, `API_CONTAINER`, `ENV_FILE`.
 
 ## 3. Akşam kapanış yedeğiyle ilişkisi
 
@@ -60,3 +62,16 @@ Dosyayı yalnız açmak için (geri yüklemeden):
 read -rs BACKUP_PASSPHRASE && export BACKUP_PASSPHRASE
 openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:BACKUP_PASSPHRASE -in YEDEK.dump.enc -out YEDEK.dump
 ```
+
+### Yüklenen belgeleri geri açmak
+
+`restore_db.sh` yalnız veritabanını geri yükler. Belgeler için arşivi önce ayrı bir klasöre açıp kontrol edin:
+
+```bash
+mkdir -p ~/belge_geri
+read -rs BACKUP_PASSPHRASE && export BACKUP_PASSPHRASE
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:BACKUP_PASSPHRASE \
+  -in ~/onpar_yedekler/onpar_private_uploads_TARIH.tar.gz.enc | tar -xzf - -C ~/belge_geri
+```
+
+Şifresiz arşivde: `tar -xzf onpar_private_uploads_TARIH.tar.gz -C ~/belge_geri`.

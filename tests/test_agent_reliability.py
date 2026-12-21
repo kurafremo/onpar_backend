@@ -1,6 +1,6 @@
 """
 On-Par Enterprise ERP - Agent Observability, Reliability & Sanity Checks Unit Test Suite
-Google Shopping Konsensüs, Sıkı Marka Doğrulaması (Strict Brand Matching) ve Zero-Touch Onay Testleri.
+Sıkı Marka Doğrulaması (Strict Brand Matching) ve Zero-Touch Onay Testleri.
 """
 
 import asyncio
@@ -27,21 +27,12 @@ from api.toros_router import (
     recalculate_work_order_totals,
     add_work_order_item
 )
-from services.pdf_generator import (
-    generate_toros_work_order_pdf,
-    generate_onpar_sale_receipt_pdf
-)
+from services.pdf_generator import generate_onpar_sale_receipt_pdf
+from services.pdf_service import generate_toros_work_order_pdf
 from schemas.toros import CrossCompanyPaymentCreate, WorkOrderItemCreate, WorkOrderItemType
 from sqlalchemy import Numeric
 from decimal import Decimal
 from fastapi import HTTPException
-from services.scraper import (
-    AutomotiveMarketScraper,
-    detect_antibot_challenge,
-    parse_turkish_price_text,
-    extract_prices_and_cards_from_html,
-    build_google_shopping_url
-)
 from services.llm_extractor import check_brand_compatibility
 from services.structured_logger import AgentStructuredAudit
 from api.pricing_router import (
@@ -67,57 +58,6 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
             proposed_buy_price=None
         )
         self.mock_db = MagicMock()
-
-    # =========================================================================
-    # 1. GOOGLE SHOPPING SCRAPING & MEDIAN CONSENSUS
-    # =========================================================================
-
-    def test_parse_turkish_price_text(self):
-        """Türkçe e-ticaret fiyat metinleri doğru float değerlere çevrilmelidir."""
-        self.assertEqual(parse_turkish_price_text("1.450,50 TL"), 1450.50)
-        self.assertEqual(parse_turkish_price_text("₺ 750"), 750.00)
-        self.assertEqual(parse_turkish_price_text("2.199 TL"), 2199.00)
-        self.assertEqual(parse_turkish_price_text("450,00 TL"), 450.00)
-        self.assertEqual(parse_turkish_price_text("₺1.250,00"), 1250.00)
-        self.assertEqual(parse_turkish_price_text("50 TL"), 50.00)
-
-    def test_google_shopping_median_filters_extreme_outliers(self):
-        """Google Shopping sonuçlarından hesaplanan ortanca (median) fiyat, uç değerleri (outlier) elemeli."""
-        # Senaryo: 480, 500, 520 TL'lik balata arasına 5.000 TL'lik yanlış ürün/takım karışması
-        raw_html = """
-        <html>
-            <body>
-                <div class="sh-dgr__content">
-                    <h3>Bosch Ön Fren Balatası Egea</h3>
-                    <span class="a8Pemb">480,00 TL</span>
-                </div>
-                <div class="sh-dgr__content">
-                    <h3>Bosch Balata Takımı</h3>
-                    <span class="a8Pemb">500,00 TL</span>
-                </div>
-                <div class="sh-dgr__content">
-                    <h3>Bosch Egea Ön Balata</h3>
-                    <span class="a8Pemb">520,00 TL</span>
-                </div>
-                <div class="sh-dgr__content">
-                    <h3>Hatalı Listeleme / Komple Aksesuarlı Motor Parçası</h3>
-                    <span class="a8Pemb">5.000,00 TL</span>
-                </div>
-            </body>
-        </html>
-        """
-        prices, median_price, items = extract_prices_and_cards_from_html(raw_html)
-        self.assertEqual(len(prices), 4)
-        # 480, 500, 520, 5000 -> Median: (500 + 520) / 2 = 510.0
-        self.assertEqual(median_price, 510.0)
-        self.assertLess(median_price, 1000.0)  # 5000 TL uç değeri ortancayı saptıramaz
-
-    def test_build_google_shopping_url(self):
-        """Google Shopping arama URL'si brand ve oem_code ile &tbm=shop parametresiyle üretilmelidir."""
-        url = build_google_shopping_url(oem_code="0242235667", brand="Bosch")
-        self.assertIn("tbm=shop", url)
-        self.assertIn("Bosch", url)
-        self.assertIn("0242235667", url)
 
     # =========================================================================
     # 2. STRICT BRAND MATCHING (CRITICAL)
@@ -272,8 +212,23 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
     # 5. FRONTEND APPROVALS API ENDPOINTS
     # =========================================================================
 
+    @staticmethod
+    def _part_only_db(part):
+        """SparePart sorgusuna `part`, diğer modellere None döndüren sahte oturum."""
+        db = MagicMock()
+
+        def query(model):
+            q = MagicMock()
+            found = part if model is models.SparePart else None
+            q.filter.return_value.first.return_value = found
+            q.filter.return_value.with_for_update.return_value.first.return_value = found
+            return q
+
+        db.query.side_effect = query
+        return db
+
     def test_approve_proposed_price_endpoint(self):
-        """approve-price/{part_id} çağrıldığında buy_price = proposed_buy_price olmalı ve bayrak sıfırlanmalıdır."""
+        """approve-price/{part_id}?update_buy_price=true: buy_price = proposed_buy_price olmalı ve bayrak sıfırlanmalıdır."""
         part = models.SparePart(
             id=202,
             name="Hava Filtresi",
@@ -284,11 +239,10 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
             is_deleted=False
         )
 
-        db = MagicMock()
-        db.query().filter().first.return_value = part
+        db = self._part_only_db(part)
         mock_user = models.User(id=1, username="patron", role="patron")
 
-        res = approve_proposed_price(part_id=202, db=db, current_user=mock_user)
+        res = approve_proposed_price(part_id=202, update_buy_price=True, db=db, current_user=mock_user)
 
         self.assertEqual(res["status"], "success")
         self.assertEqual(part.buy_price, 250.0)
@@ -308,8 +262,7 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
             is_deleted=False
         )
 
-        db = MagicMock()
-        db.query().filter().first.return_value = part
+        db = self._part_only_db(part)
         mock_user = models.User(id=1, username="patron", role="patron")
 
         res = reject_proposed_price(part_id=303, db=db, current_user=mock_user)
@@ -515,7 +468,7 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
     # =========================================================================
 
     def test_generate_toros_work_order_pdf_creates_valid_pdf_file(self):
-        """TOROS TAMİRHANE SERVİS FORMU PDF'i üretilmeli ve statik dosya yoluna kaydedilmelidir."""
+        """TOROS TAMİRHANE SERVİS FORMU PDF'i diske yazılmadan bayt olarak üretilmelidir."""
         customer = models.Customer(id=10, name="Mehmet Yılmaz", phone="05551234567", onpar_balance=Decimal("1200.00"))
         vehicle = models.TorosVehicle(id=5, plate="34ABC123", brand="Renault", model="Megane IV", year=2022, last_km=85000)
         wo = models.WorkOrder(
@@ -560,12 +513,12 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
         db = MagicMock()
         db.query().filter().first.return_value = wo
 
-        file_path, static_url, pdf_buf = generate_toros_work_order_pdf(db=db, work_order_id=88)
+        filename, pdf = generate_toros_work_order_pdf(db=db, work_order_id=88)
 
-        self.assertTrue(os.path.exists(file_path))
-        self.assertTrue(static_url.startswith("/static/pdfs/TOROS_SERVIS_FORMU_"))
-        self.assertTrue(pdf_buf.getvalue().startswith(b"%PDF"))
-        self.assertEqual(wo.invoice_pdf_path, static_url)
+        self.assertEqual(filename, "TOROS_MUSTERI_2026-0088.pdf")
+        self.assertTrue(pdf.startswith(b"%PDF"))
+        self.assertIsNone(wo.invoice_pdf_path)
+        db.commit.assert_not_called()
 
     def test_generate_onpar_sale_receipt_pdf_creates_valid_pdf_file(self):
         """ONPAR YEDEK PARÇA SATIŞ FİŞİ PDF'i Decimal(10,2) hassasiyetle üretilmelidir."""
@@ -600,11 +553,10 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
 
         db.query.side_effect = query_side_effect
 
-        file_path, static_url, pdf_buf = generate_onpar_sale_receipt_pdf(db=db, sale_id=501)
+        filename, pdf = generate_onpar_sale_receipt_pdf(db=db, sale_id=501)
 
-        self.assertTrue(os.path.exists(file_path))
-        self.assertTrue(static_url.startswith("/static/pdfs/ONPAR_SATIS_FISI_"))
-        self.assertTrue(pdf_buf.getvalue().startswith(b"%PDF"))
+        self.assertEqual(filename, "ONPAR_SATIS_FISI_501.pdf")
+        self.assertTrue(pdf.startswith(b"%PDF"))
 
     # =========================================================================
     # 9. GEMINI MODEL CONFIG & PRICING ENGINE NOT_FOUND REGRESSION TESTS
@@ -699,7 +651,9 @@ class TestAgentObservabilityAndReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.status, "SUCCESS")
         self.assertEqual(summary.errors, [])
         self.assertEqual(summary.total_scanned, 1)
-        self.assertEqual(summary.approvals_created, 1)
+        # Faz 1: bulunamayan ürün "Onaya Sunulan" sayılmaz; ayrı NOT_FOUND sayacına düşer.
+        self.assertEqual(summary.approvals_created, 0)
+        self.assertEqual(summary.not_found, 1)
         self.assertTrue(self.mock_part.needs_manual_review)
 
 
