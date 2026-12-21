@@ -632,9 +632,6 @@ def get_onpar_sale_receipt_pdf(
     show_discount: Optional[bool] = Query(
         None, description="Belgede İskonto Satırını Göster (boş = ayar varsayılanı)"
     ),
-    show_discount: Optional[bool] = Query(
-        None, description="Belgede İskonto Satırını Göster (boş = ayar varsayılanı)"
-    ),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
