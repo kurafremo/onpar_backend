@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -576,3 +577,169 @@ def recent_barcode_examples(db: Session, text: str, limit: int = MAX_BARCODE_EXA
         {"part_name": r.part_name[:80], "brand": r.brand, "category": r.category}
         for _, r in best[:min(limit, MAX_BARCODE_EXAMPLES)]
     ]
+
+
+# ---------------------------------------------------------------------------
+# Ölçüm özeti (GET /api/admin/agents/metrics ve haftalık Telegram raporu)
+# ---------------------------------------------------------------------------
+MAX_METRIC_DOMAINS = 3
+INVOICE_FIELD_LABELS = {
+    "pack_multiplier": "Koli çarpanı",
+    "vat_rate": "KDV oranı",
+    "discount_rates": "İskonto",
+    "quantity": "Miktar",
+    "unit_price": "Birim fiyat",
+    "part_id": "Ürün eşleşmesi",
+    "missed_line": "Okunmayan satır",
+}
+
+
+def _percent(part: int, whole: int) -> Optional[float]:
+    """0-100, tek ondalık. Payda 0 ise None: "veri yok" ile "%0" karışmasın."""
+    return round(100.0 * part / whole, 1) if whole else None
+
+
+def _domain_metrics(db: Session, now: datetime) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """(en güvenilir 3, en sorunlu 3). Skor 50'nin altı sorunludur; bir site iki listede birden yer almaz."""
+    table = models.DomainReliability
+
+    def view(row: models.DomainReliability) -> Dict[str, Any]:
+        until = _aware(row.cooldown_until)
+        return {
+            "domain": row.domain,
+            "reliability_score": float(row.reliability_score),
+            "total_attempts": row.total_attempts,
+            "valid_price_count": row.valid_price_count,
+            "bot_block_count": row.bot_block_count,
+            "approved_count": row.approved_count,
+            "rejected_count": row.rejected_count,
+            "in_cooldown": bool(until and until > now),
+            "cooldown_until": until.isoformat() if until else None,
+        }
+
+    best = (
+        db.query(table)
+        # Hiç fiyat vermemiş site 50 puanda durabilir (yalnız ağ hatası); güvenilir sayılmaz.
+        .filter(table.reliability_score >= DEFAULT_SCORE, (table.valid_price_count > 0) | (table.approved_count > 0))
+        .order_by(table.reliability_score.desc(), table.valid_price_count.desc(), table.domain)
+        .limit(MAX_METRIC_DOMAINS).all()
+    )
+    worst = (
+        db.query(table).filter(table.reliability_score < DEFAULT_SCORE)
+        .order_by(table.reliability_score, table.total_attempts.desc(), table.domain)
+        .limit(MAX_METRIC_DOMAINS).all()
+    )
+    return [view(r) for r in best], [view(r) for r in worst]
+
+
+def _invoice_line_metrics(db: Session, since: datetime) -> Tuple[int, List[Dict[str, Any]]]:
+    """(kullanıcının değiştirmediği otomatik ürün eşleşmesi sayısı, en sık düzeltilen alanlar)."""
+    log = models.AgentFeedbackLog
+    matched, fields = 0, Counter()
+    rows = db.query(log.raw_ai_output, log.user_final_output, log.error_type).filter(
+        log.agent_name == AGENT_INVOICE, log.created_at >= since, log.decision.in_(("APPROVED", "CORRECTED"))
+    )
+    for ai, final, error_type in rows:
+        corrected = (final or {}).get("corrected_fields") or []
+        if error_type == "MISSED_LINE":  # ajan satırı hiç görmedi; ürün eşleşmesi hatası değildir
+            fields["missed_line"] += 1
+            continue
+        fields.update(corrected)
+        matched += (ai or {}).get("part_id") is not None and "part_id" not in corrected
+    ordered = sorted(fields.items(), key=lambda f: (-f[1], f[0]))
+    return matched, [{"field": f, "label": INVOICE_FIELD_LABELS.get(f, f), "count": n} for f, n in ordered]
+
+
+def _sale_category_metrics(db: Session, since: datetime) -> List[Dict[str, Any]]:
+    """Dönemde fiyat uygulanan veya medyan marjı devrede olan kategoriler."""
+    log = models.AgentFeedbackLog
+    applied = (log.agent_name == AGENT_SALE_PRICE, log.decision.in_(("APPROVED", "CORRECTED")), log.category.is_not(None))
+    counts = {c: n for c, n in db.query(log.category, func.count(log.id)).filter(
+        *applied, log.created_at >= since).group_by(log.category)}
+    known = [c for (c,) in db.query(log.category).filter(*applied).distinct()]
+    out = [
+        {
+            "category": category,
+            "applied": counts.get(category, 0),
+            "sample_count": samples,
+            "median_active": margin is not None,
+            "median_margin_percent": float(margin) if margin is not None else None,
+        }
+        for category, (margin, samples) in category_margins(db, known).items()
+        if category in counts or margin is not None
+    ]
+    return sorted(out, key=lambda c: (-c["applied"], c["category"]))
+
+
+def agent_metrics(db: Session, days: int = 7, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Son `days` günün ajan özeti. Oranlar yüzdedir (0-100); payda yoksa None.
+
+    Yalnız sayaç, alan adı ve kategori döner; ham ajan çıktısı, ürün veya kullanıcı bilgisi dönmez.
+    Site sayaçları (total_site_attempts, domain listeleri, sample_count) dönemlik değil, baştan beridir.
+    """
+    now = now or _now()
+    since = now - timedelta(days=days)
+    log = models.AgentFeedbackLog
+    groups = db.query(
+        log.agent_name, log.decision, log.selected_rank, func.count(log.id)
+    ).filter(log.created_at >= since).group_by(log.agent_name, log.decision, log.selected_rank).all()
+
+    def count(agent: str, *decisions: str) -> int:
+        return sum(n for a, d, _r, n in groups if a == agent and (not decisions or d in decisions))
+
+    price_total, price_ok, price_no = (count(AGENT_PRICING), count(AGENT_PRICING, "APPROVED"), count(AGENT_PRICING, "REJECTED"))
+    best, worst = _domain_metrics(db, now)
+
+    barcode_total, barcode_fixed = count(AGENT_BARCODE), count(AGENT_BARCODE, "CORRECTED")
+    barcode_used = barcode_fixed + count(AGENT_BARCODE, "APPROVED")
+    top1 = sum(n for a, _d, rank, n in groups if a == AGENT_BARCODE and rank == 1)
+
+    lines_ok, lines_fixed = count(AGENT_INVOICE, "APPROVED"), count(AGENT_INVOICE, "CORRECTED")
+    matched, fields = _invoice_line_metrics(db, since)
+
+    sale_fixed = count(AGENT_SALE_PRICE, "CORRECTED")
+    sale_applied = sale_fixed + count(AGENT_SALE_PRICE, "APPROVED")
+
+    return {
+        "days": days,
+        "since": since.isoformat(),
+        "until": now.isoformat(),
+        "agents": {
+            AGENT_PRICING: {
+                "total_feedback": price_total,
+                "total_site_attempts": int(db.query(func.sum(models.DomainReliability.total_attempts)).scalar() or 0),
+                "approved": price_ok,
+                "rejected": price_no,
+                "no_price": count(AGENT_PRICING, "NOT_FOUND"),
+                "valid_suggestion_rate": _percent(price_ok + price_no, price_total),
+                "approval_rate": _percent(price_ok, price_ok + price_no),
+                "rejection_rate": _percent(price_no, price_ok + price_no),
+                "most_reliable_domains": best,
+                "most_problematic_domains": worst,
+            },
+            AGENT_BARCODE: {
+                "total": barcode_total,
+                "top1_hits": top1,
+                "top1_hit_rate": _percent(top1, barcode_total),
+                "corrected": barcode_fixed,
+                "correction_rate": _percent(barcode_fixed, barcode_used),
+                "rejected": count(AGENT_BARCODE, "REJECTED"),
+            },
+            AGENT_INVOICE: {
+                "total_lines": lines_ok + lines_fixed,
+                "approved": lines_ok,
+                "corrected": lines_fixed,
+                "rejected": count(AGENT_INVOICE, "REJECTED"),
+                "auto_matched": matched,
+                "auto_match_rate": _percent(matched, lines_ok + lines_fixed),
+                "most_corrected_fields": fields,
+            },
+            AGENT_SALE_PRICE: {
+                "total_applied": sale_applied,
+                "corrected": sale_fixed,
+                "correction_rate": _percent(sale_fixed, sale_applied),
+                "dismissed": count(AGENT_SALE_PRICE, "REJECTED"),
+                "categories": _sale_category_metrics(db, since),
+            },
+        },
+    }

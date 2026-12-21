@@ -35,6 +35,12 @@ Her uç birden çok yol ile yayınlanır; yenisini eklerken kopyala:
 
 Statik yollar (`/api/toros/vehicles/lookup/{plate}`) dinamik yollardan (`/api/toros/vehicles/{vehicle_id}`) **önce** tanımlanmalı.
 
+## Ajan ölçümü
+
+- `GET /api/admin/agents/metrics?days=7` (yönetici, 1-90) ve Pazartesi 08:30 TSİ Telegram raporu aynı özeti kullanır: `services/agent_learning.py::agent_metrics`.
+  Oranlar yüzdedir, payda yoksa `null`. Yalnız sayaç/alan adı/kategori döner; ham ajan çıktısı veya kullanıcı bilgisi ekleme.
+- Telegram mesajları HTML'dir: değişken metni `html.escape` ile yaz. Telegram/DB istisna metnini loglama (token/adres taşır), türünü yaz.
+
 ## Para ve stok
 
 - Tüm tutarlar `Decimal`: `to_decimal(x)`; `Decimal("0.00")` ile başlat; `float` toplama yok.

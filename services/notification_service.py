@@ -55,4 +55,5 @@ def send_telegram_message(message: str):
     try:
         requests.post(url, data=payload, timeout=5, verify=True)
     except Exception as e:
-        logger.error(f"Telegram mesajı gönderilemedi: {e}")
+        # İstisna metni bot token'ı içeren adresi taşır; yalnız türü yazılır.
+        logger.error(f"Telegram mesajı gönderilemedi: {type(e).__name__}")

@@ -13,6 +13,7 @@ from api.deps import get_current_user, require_admin
 from config.settings import settings
 from database import get_db
 from schemas.onpar import DeviceTokenCreate
+from services.agent_learning import agent_metrics
 from services.rate_limiter import bulk_scan_limiter
 from services.scheduler import agent_scheduler
 
@@ -92,6 +93,19 @@ def register_device_token(
         "status": "success",
         "message": "Cihaz bildirimi basariyla kaydedildi.",
     }
+
+
+@system_router.get("/api/admin/agents/metrics")
+@system_router.get("/api/admin/agents/metrics/")
+@system_router.get("/admin/agents/metrics")
+@system_router.get("/admin/agents/metrics/")
+def get_agent_metrics(
+    days: int = Query(7, ge=1, le=90),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    """Ajanların son `days` gündeki isabet, onay ve düzeltme özeti (salt okunur)."""
+    return agent_metrics(db, days)
 
 
 @system_router.get("/api/audit-logs")

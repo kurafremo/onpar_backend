@@ -5,6 +5,7 @@ Dry-Run, Denetim İzi ve Gelişmiş Telegram Raporlama Destekli.
 """
 
 import asyncio
+import html
 import logging
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
@@ -13,10 +14,79 @@ from apscheduler.triggers.cron import CronTrigger
 
 from database import SessionLocal
 from config.settings import settings
+from services.agent_learning import agent_metrics
+from services.pdf_generator import ISTANBUL_TZ
 from services.pricing_engine import pricing_engine
 from services.notification_service import send_telegram_message
 
 logger = logging.getLogger("onpar_scheduler")
+
+WEEKLY_REPORT_DAYS = 7
+# Bunun altındaki kayıtla yüzde vermek yanıltıcıdır.
+MIN_WEEKLY_RECORDS = 5
+
+
+def format_weekly_agent_report(metrics: Dict[str, Any]) -> str:
+    """agent_metrics çıktısından kısa Türkçe Telegram (HTML) mesajı. Kaydı olmayan ajan yazılmaz."""
+    agents = metrics["agents"]
+    price, barcode = agents["PRICING"], agents["BARCODE_OEM"]
+    invoice, sale = agents["INVOICE_PARSER"], agents["SALE_PRICE_SUGGESTION"]
+    title = "📊 <b>Haftalık Ajan Raporu</b>"
+    total = price["total_feedback"] + barcode["total"] + invoice["total_lines"] + sale["total_applied"]
+    if total < MIN_WEEKLY_RECORDS:
+        return f"{title}\n\nBu hafta henüz yeterli onaylı veri birikmedi ({total} kayıt)."
+
+    def pct(value: Optional[float]) -> str:
+        return "-" if value is None else f"%{value:g}".replace(".", ",")
+
+    def sites(rows: list) -> str:
+        return ", ".join(
+            f"{html.escape(d['domain'])} ({d['reliability_score']:.0f}{', beklemede' if d['in_cooldown'] else ''})"
+            for d in rows
+        )
+
+    blocks = [title]
+    if price["total_feedback"]:
+        blocks.append(
+            f"💰 <b>Fiyat ajanı:</b> {price['total_feedback']} karar\n"
+            f"Geçerli öneri {pct(price['valid_suggestion_rate'])} | Onay {pct(price['approval_rate'])} | "
+            f"Red {pct(price['rejection_rate'])}"
+        )
+    lines = []
+    if price["most_reliable_domains"]:
+        lines.append(f"👍 Güvenilir siteler: {sites(price['most_reliable_domains'])}")
+    if price["most_problematic_domains"]:
+        lines.append(f"👎 Sorunlu siteler: {sites(price['most_problematic_domains'])}")
+    if lines:
+        blocks.append("\n".join(lines))
+    if barcode["total"]:
+        blocks.append(
+            f"🔎 <b>Barkod / OEM:</b> {barcode['total']} kayıt\n"
+            f"İlk aday tuttu {pct(barcode['top1_hit_rate'])} | Düzeltme {pct(barcode['correction_rate'])} | "
+            f"Red {barcode['rejected']}"
+        )
+    if invoice["total_lines"]:
+        text = (
+            f"🧾 <b>Fatura okuma:</b> {invoice['total_lines']} satır\n"
+            f"Otomatik eşleşme {pct(invoice['auto_match_rate'])} | Düzeltilen satır {invoice['corrected']}"
+        )
+        if invoice["most_corrected_fields"]:
+            text += "\nEn sık düzeltilen: " + ", ".join(
+                f"{html.escape(f['label'])} ({f['count']})" for f in invoice["most_corrected_fields"][:3]
+            )
+        blocks.append(text)
+    if sale["total_applied"]:
+        text = (
+            f"🏷️ <b>Satış fiyatı:</b> {sale['total_applied']} uygulama\n"
+            f"Öneri elle değiştirildi {pct(sale['correction_rate'])}"
+        )
+        active = [c for c in sale["categories"] if c["median_active"]]
+        if active:
+            text += "\nMedyan marj devrede: " + ", ".join(
+                f"{html.escape(c['category'][:40])} {pct(c['median_margin_percent'])}" for c in active[:5]
+            )
+        blocks.append(text)
+    return "\n\n".join(blocks)
 
 
 class AgentSchedulerManager:
@@ -143,6 +213,20 @@ class AgentSchedulerManager:
             db.close()
             self.is_running_task = False
 
+    def send_weekly_agent_report(self) -> None:
+        """Haftalık ajan özetini Telegram'a yollar. Eşzamanlı fonksiyon: APScheduler ayrı thread'de çalıştırır."""
+        try:
+            db = SessionLocal()
+            try:
+                message = format_weekly_agent_report(agent_metrics(db, WEEKLY_REPORT_DAYS))
+            finally:
+                db.close()
+            send_telegram_message(message)
+            logger.info("[SCHEDULER] Haftalık ajan raporu görevi çalıştı.")
+        except Exception as e:
+            # Veritabanı hatası bağlantı adresini taşıyabilir; yalnız türü yazılır.
+            logger.error(f"[SCHEDULER] Haftalık ajan raporu gönderilemedi: {type(e).__name__}")
+
     def start(self):
         """Scheduler'ı başlatır ve cron görevini kaydeder."""
         if not settings.SCHEDULER_ENABLED:
@@ -164,6 +248,17 @@ class AgentSchedulerManager:
             id="autonomous_pricing_agent_job",
             name="Otonom Fiyat & Fırsat Ajanı (Günde 2 Kez)",
             replace_existing=True
+        )
+
+        # Sunucu 07:30-20:30 (TSİ) arası açık; günlük fiyat taramasından önce biter.
+        self.scheduler.add_job(
+            self.send_weekly_agent_report,
+            trigger=CronTrigger(day_of_week="mon", hour=8, minute=30, timezone=ISTANBUL_TZ),
+            id="weekly_agent_report_job",
+            name="Haftalık Ajan Raporu (Pazartesi 08:30 TSİ)",
+            replace_existing=True,
+            misfire_grace_time=3600,
+            coalesce=True,
         )
 
         self.scheduler.start()
