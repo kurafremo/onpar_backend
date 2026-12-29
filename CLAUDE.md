@@ -14,6 +14,7 @@ api/deps.py             get_current_user, require_admin, kasa yardımcıları,
 api/parts_router.py     /api/spare-parts (liste, {barcode} sorgu, CRUD)
 api/sales_router.py     /api/sales (tekli, bulk, history, receipt-pdf, update, delete)
 api/toros_router.py     /api/toros/* (müşteri, araç, plaka lookup, iş emri, kalem, ödeme, kasa, virman)
+api/admin_agents_router.py  /api/admin/agents/* (Ajan Kontrol Merkezi: karar geçmişi, siteler, hafıza, teşhis; yalnız yönetici)
 api/customers_router.py / suppliers_router.py / cash_router.py / executive_router.py / ai_router.py ...
 schemas/onpar.py        OnPar Pydantic şemaları (SaleCreate, SaleResponse ...)
 schemas/toros.py        Toros Pydantic şemaları
@@ -40,6 +41,16 @@ Statik yollar (`/api/toros/vehicles/lookup/{plate}`) dinamik yollardan (`/api/to
 - `GET /api/admin/agents/metrics?days=7` (yönetici, 1-90) ve Pazartesi 08:30 TSİ Telegram raporu aynı özeti kullanır: `services/agent_learning.py::agent_metrics`.
   Oranlar yüzdedir, payda yoksa `null`. Yalnız sayaç/alan adı/kategori döner; ham ajan çıktısı veya kullanıcı bilgisi ekleme.
 - Telegram mesajları HTML'dir: değişken metni `html.escape` ile yaz. Telegram/DB istisna metnini loglama (token/adres taşır), türünü yaz.
+
+## Fiyat taraması ve dayanıklılık
+
+- Otomatik tarama günde BİR kez, 12:00 Europe/Istanbul. Saat `config/settings.py` içinde sabittir, `.env`'den okunmaz.
+  Zamanlanmış görev `run_daily_scan()` üzerinden çalışır; gün `app_settings.price_scan_last_auto_date` ile işaretlenir, aynı gün ikinci
+  otomatik tarama olmaz. Elle tetikleme (`/api/pricing/agent/run`) `execute_agent_job`'ı doğrudan çağırır, bu sınıra girmez.
+- Gemini'nin tüm modelleri 503/504 dönerse `llm_breaker` 10 dk açılır: hakem HEURISTIC'e düşer, neden `LLM_UNAVAILABLE` yazılır.
+  LLM'siz sonuç 48 saatlik önbelleğe alınmaz. Alış çapası (0.70x–3.50x) bu durumda da aynen uygulanır.
+- Arama gürültüsü `noise_reason` ile elenir; ürün kodunu içeren ilan hiçbir zaman elenmez.
+- Site puanı sıfırlama `app_settings.domain_score_baselines` yazar; sayaçlar silinmez, puan bu taban üzerinden hesaplanır.
 
 ## Para ve stok
 

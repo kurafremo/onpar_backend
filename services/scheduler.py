@@ -1,6 +1,6 @@
 """
 On-Par Enterprise ERP - APScheduler Autonomous Background Scheduler
-Günde 2 kez çalışan otonom fiyat ve fırsat tarama zamanlayıcısı.
+Günde 1 kez (12:00 Europe/Istanbul) çalışan otonom fiyat ve fırsat tarama zamanlayıcısı.
 Dry-Run, Denetim İzi ve Gelişmiş Telegram Raporlama Destekli.
 """
 
@@ -11,7 +11,9 @@ from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from sqlalchemy.exc import IntegrityError
 
+import models
 from database import SessionLocal
 from config.settings import settings
 from services.agent_learning import agent_metrics
@@ -20,6 +22,10 @@ from services.pricing_engine import pricing_engine
 from services.notification_service import send_telegram_message
 
 logger = logging.getLogger("onpar_scheduler")
+
+PRICE_SCAN_JOB_ID = "autonomous_pricing_agent_job"
+# app_settings anahtarı: otomatik taramanın son çalıştığı gün (TSİ). Konteyner yeniden başlasa da korunur.
+LAST_AUTO_SCAN_KEY = "price_scan_last_auto_date"
 
 WEEKLY_REPORT_DAYS = 7
 # Bunun altındaki kayıtla yüzde vermek yanıltıcıdır.
@@ -92,14 +98,50 @@ def format_weekly_agent_report(metrics: Dict[str, Any]) -> str:
 class AgentSchedulerManager:
     """
     APScheduler tabanlı asenkron görev yöneticisi.
-    Günde 2 kez (varsayılan: 09:00 ve 15:00) otomatik fiyat araştırmasını yürütür.
+    Günde 1 kez (12:00 TSİ) otomatik fiyat araştırmasını yürütür.
     """
 
     def __init__(self):
-        self.scheduler = AsyncIOScheduler()
+        self.scheduler = AsyncIOScheduler(timezone=ISTANBUL_TZ)
         self.is_running_task: bool = False
         self.last_run_time: Optional[datetime] = None
         self.last_summary: Optional[Dict[str, Any]] = None
+
+    def _claim_today(self) -> bool:
+        """Bugünün (TSİ) otomatik taramasını üstlenir; bugün zaten çalıştıysa False döner."""
+        today = datetime.now(ISTANBUL_TZ).date().isoformat()
+        table = models.AppSetting
+        db = SessionLocal()
+        try:
+            row = db.query(table).filter(table.key == LAST_AUTO_SCAN_KEY).with_for_update().first()
+            if row is None:
+                db.add(table(key=LAST_AUTO_SCAN_KEY, value=today))
+            elif row.value == today:
+                return False
+            else:
+                row.value = today
+            db.commit()
+            return True
+        except IntegrityError:  # aynı anda başka süreç üstlendi
+            db.rollback()
+            return False
+        finally:
+            db.close()
+
+    async def run_daily_scan(self) -> None:
+        """Zamanlanmış günlük tarama. Elle başlatılan taramalar bu sınıra takılmaz."""
+        if self.is_running_task:
+            logger.warning("[SCHEDULER] Elle başlatılan tarama sürüyor; günlük tarama atlandı.")
+            return
+        try:
+            claimed = self._claim_today()
+        except Exception as e:
+            logger.error(f"[SCHEDULER] Günlük tarama kaydı okunamadı, tarama başlatılmadı: {type(e).__name__}")
+            return
+        if not claimed:
+            logger.info("[SCHEDULER] Bugünün otomatik taraması zaten yapılmış; ikinci tarama atlandı.")
+            return
+        await self.execute_agent_job()
 
     async def execute_agent_job(self, dry_run: Optional[bool] = None, limit: Optional[int] = None):
         """
@@ -148,6 +190,9 @@ class AgentSchedulerManager:
                 f"🎯 <b>Yakalanan Fırsat:</b> {firsatlar}\n"
             )
 
+            yz_kapali = self.last_summary.get("llm_unavailable_count") or 0
+            if yz_kapali:
+                rapor += f"🤖 <b>Yapay zekâ yoğundu (LLM_UNAVAILABLE):</b> {yz_kapali} ürün yalnız kod eşleşmesiyle tarandı\n"
             if reddedilen > 0:
                 rapor += f"🛡️ <b>Hatalı / Aşırı Sapma (Engellenen):</b> {reddedilen}\n"
             rapor += "\n"
@@ -207,8 +252,9 @@ class AgentSchedulerManager:
             send_telegram_message(rapor)
             
         except Exception as e:
-            logger.error(f"[SCHEDULER] Ajan görevi yürütülürken kritik hata: {e}", exc_info=True)
-            send_telegram_message(f"🚨 <b>Kritik Hata:</b> Fiyat ajanı tarama yaparken çöktü!\n\nDetay: <i>{str(e)[:100]}...</i>")
+            # İstisna metni veritabanı adresi veya anahtar taşıyabilir; yalnız türü yazılır.
+            logger.error(f"[SCHEDULER] Ajan görevi yürütülürken kritik hata: {type(e).__name__}")
+            send_telegram_message(f"🚨 <b>Kritik Hata:</b> Fiyat ajanı tarama yaparken durdu!\n\nHata türü: <i>{type(e).__name__}</i>")
         finally:
             db.close()
             self.is_running_task = False
@@ -239,15 +285,20 @@ class AgentSchedulerManager:
 
         trigger = CronTrigger(
             hour=settings.SCHEDULER_CRON_HOURS,
-            minute=settings.SCHEDULER_CRON_MINUTE
+            minute=settings.SCHEDULER_CRON_MINUTE,
+            timezone=ISTANBUL_TZ,  # konteyner saati UTC olsa da 12:00 TSİ
         )
 
         self.scheduler.add_job(
-            self.execute_agent_job,
+            self.run_daily_scan,
             trigger=trigger,
-            id="autonomous_pricing_agent_job",
-            name="Otonom Fiyat & Fırsat Ajanı (Günde 2 Kez)",
-            replace_existing=True
+            id=PRICE_SCAN_JOB_ID,
+            name="Otonom Fiyat & Fırsat Ajanı (Günde 1 Kez, 12:00 TSİ)",
+            replace_existing=True,
+            # Günde tek hak var: olay döngüsü birkaç saniye geciktiyse tarama kaybolmasın.
+            misfire_grace_time=1800,
+            coalesce=True,
+            max_instances=1,
         )
 
         # Sunucu 07:30-20:30 (TSİ) arası açık; günlük fiyat taramasından önce biter.
@@ -262,10 +313,10 @@ class AgentSchedulerManager:
         )
 
         self.scheduler.start()
-        logger.info(f"[SCHEDULER] Otonom zamanlayıcı aktif! Görev saatleri: Her gün {settings.SCHEDULER_CRON_HOURS}:{settings.SCHEDULER_CRON_MINUTE:0>2}")
+        logger.info(f"[SCHEDULER] Otonom zamanlayıcı aktif! Fiyat taraması: günde 1 kez, {self.scan_time} ({settings.SCHEDULER_TIMEZONE})")
         
         # SUNUCU AÇILIŞ BİLDİRİMİ
-        send_telegram_message("⚡ <b>On-Par Enterprise ERP</b> sunucu Ajanı veri çekmek için uyandırıldı. Ajan zamanlayıcısı aktif!")
+        send_telegram_message(f"⚡ <b>On-Par Enterprise ERP</b> sunucusu açıldı. Günlük fiyat taraması saati: {self.scan_time} (TSİ).")
 
     def shutdown(self):
         """Uygulama kapanırken zamanlayıcıyı güvenle durdurur."""
@@ -274,6 +325,25 @@ class AgentSchedulerManager:
             logger.info("[SCHEDULER] Zamanlayıcı güvenle kapatıldı.")
             # SUNUCU KAPANIŞ BİLDİRİMİ
             send_telegram_message("🛑 <b>On-Par Sunucu Ajanı</b> durduruldu. Ajan zamanlayıcısı kapatıldı.")
+
+    @property
+    def scan_time(self) -> str:
+        return f"{int(settings.SCHEDULER_CRON_HOURS):02d}:{int(settings.SCHEDULER_CRON_MINUTE):02d}"
+
+    def schedule_info(self) -> Dict[str, Any]:
+        """Günlük fiyat taramasının zamanlaması (yönetici teşhis ekranı)."""
+        job = self.scheduler.get_job(PRICE_SCAN_JOB_ID) if self.scheduler.running else None
+        next_run = getattr(job, "next_run_time", None)
+        return {
+            "enabled": bool(settings.SCHEDULER_ENABLED),
+            "scheduler_running": self.scheduler.running,
+            "runs_per_day": 1,
+            "time": self.scan_time,
+            "timezone": settings.SCHEDULER_TIMEZONE,
+            "next_run_time": next_run.isoformat() if next_run else None,
+            "last_run_time": self.last_run_time.isoformat() if self.last_run_time else None,
+            "is_running": self.is_running_task,
+        }
 
     def get_status(self) -> Dict[str, Any]:
         """Ajanın ve zamanlayıcının anlık durumu."""

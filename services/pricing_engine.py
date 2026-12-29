@@ -159,6 +159,24 @@ def validate_scraped_price_data(
 
 
 
+def research_diagnostics(research: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Araştırma sonucundan kalıcı teşhis özeti. Adres (URL) ve ham yanıt saklanmaz."""
+    if not research:
+        return None
+    return {
+        "judge_mode": research.get("judge_mode"),
+        "llm_unavailable": bool(research.get("llm_unavailable")),
+        "judge_summary": research.get("judge_summary") or {},
+        "anchor_rejected": [
+            {k: o.get(k) for k in ("source_name", "price", "reason")} for o in (research.get("anchor_rejected") or [])[:5]
+        ],
+        "rejected_samples": [
+            {k: o.get(k) for k in ("title", "price", "label", "reason", "source_name")}
+            for o in (research.get("rejected_samples") or [])[:5]
+        ],
+    }
+
+
 def build_market_data_from_consensus(
     consensus: Dict[str, Any], oem_code: Optional[str], part_name: Optional[str], brand: Optional[str]
 ) -> Optional[ExtractedMarketData]:
@@ -196,6 +214,7 @@ def build_market_data_from_consensus(
         # Türkiye'de perakende TL ilan fiyatları KDV dahil yayımlanır (Fiyat Etiketi Yönetmeliği).
         vat_included=True,
         match_type=consensus.get("match_type"),
+        diagnostics=research_diagnostics(consensus),
     )
 
 class PricingAgentEngine:
@@ -558,6 +577,7 @@ class PricingAgentEngine:
         reason_detail: Optional[str] = None,
         status: str = "NOT_FOUND",
         reason_code: Optional[str] = None,
+        research: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         GÖREV 2: Bulunamayan veya fiyat çekilemeyen ürünleri sessizce atlamak yerine
@@ -609,7 +629,8 @@ class PricingAgentEngine:
             "brand": part.brand,
             "status": status,
             "reason_code": reason_code,
-            "note": note_text
+            "note": note_text,
+            "diagnostics": research_diagnostics(research),
         }, ensure_ascii=False)
         no_evidence = {
             "confidence_score": 0, "source_name": None, "raw_matched_title": None, "vat_included": None,
@@ -767,6 +788,8 @@ class PricingAgentEngine:
             "source_count": r.get("source_count") or 0,
             "raw_offer_count": r.get("raw_offer_count") or 0,
             "judge_summary": r.get("judge_summary") or {},
+            "judge_mode": r.get("judge_mode"),
+            "llm_unavailable": bool(r.get("llm_unavailable")),
             "ladder": r.get("ladder") or [],
             "domain_outcomes": r.get("domain_outcomes") or {},
             "equivalent_median": (r.get("equivalent_reference") or {}).get("median"),
@@ -914,6 +937,7 @@ class PricingAgentEngine:
                             source_url=None,
                             reason_detail="Hiçbir kaynak yanıt vermedi",
                             reason_code="NO_LISTINGS",
+                            research=research,
                         )
                     summary_data["not_found"] += 1
                     self._append_scan_report(summary_data, self._scan_report_entry(db, part, research))
@@ -1038,14 +1062,17 @@ class PricingAgentEngine:
                             source_url=last_source_url,
                             reason_detail=last_failure_reason,
                             reason_code=entry["reason_code"],
+                            research=research,
                         )
                     summary_data["not_found"] += 1
                 self._append_scan_report(summary_data, entry)
 
             except Exception as part_err:
-                err_msg = f"OEM {oem} ({part.name}) işlenirken beklenmedik hata: {str(part_err)}"
-                logger.error(err_msg, exc_info=True)
-                AgentStructuredAudit.product_error(oem_code=oem, error_message=str(part_err))
+                # Bu metin API özetine, onay notuna ve loga gider; istisna metni (SQL, adres) yerine türü yazılır.
+                err_type = type(part_err).__name__
+                err_msg = f"OEM {oem} ({part.name}) işlenirken beklenmedik hata: {err_type}"
+                logger.error(err_msg)
+                AgentStructuredAudit.product_error(oem_code=oem, error_message=err_type)
                 summary_data["errors"].append(err_msg)
                 summary_data["error_count"] += 1
                 if not is_dry_run:
@@ -1053,12 +1080,12 @@ class PricingAgentEngine:
                         db.rollback()
                         self._handle_not_found_approval(
                             db=db, part=part, source_site="MultiTierAgent", source_url=None,
-                            reason_detail=str(part_err)[:200], status="ERROR", reason_code="ERROR",
+                            reason_detail=err_type, status="ERROR", reason_code="ERROR", research=research,
                         )
                     except Exception as rec_err:
                         logger.warning(f"ERROR kaydı yazılamadı: {rec_err}")
                 try:
-                    self._append_scan_report(summary_data, self._scan_report_entry(db, part, research, error=str(part_err)))
+                    self._append_scan_report(summary_data, self._scan_report_entry(db, part, research, error=err_type))
                 except Exception:
                     pass
 
@@ -1093,6 +1120,7 @@ class PricingAgentEngine:
             validation_rejected_items=summary_data["validation_rejected_items"],
             scan_report=summary_data["scan_report"],
             reason_counts=dict(Counter(e["reason_code"] for e in summary_data["scan_report"] if e.get("reason_code"))),
+            llm_unavailable_count=sum(1 for e in summary_data["scan_report"] if e.get("llm_unavailable")),
         )
 
 

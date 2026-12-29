@@ -24,8 +24,9 @@ logger = logging.getLogger("onpar_llm_extractor")
 class GeminiServiceError(Exception):
     """Tüm yedek Gemini modelleri denendikten sonra istemciye Türkçe mesaj taşıyan hata sınıfı."""
 
-    def __init__(self, user_message: str, upstream_error: Optional[Exception] = None, status_code: Optional[int] = None):
+    def __init__(self, user_message: str, upstream_error: Optional[Exception] = None, status_code: Optional[int] = None, overloaded: bool = False):
         super().__init__(user_message)
+        self.overloaded = overloaded  # denenen tüm modeller 503/504 döndürdü
         self.user_message = user_message
         self.upstream_error = upstream_error
         self.status_code = status_code
@@ -50,6 +51,12 @@ def build_gemini_model_chain(
         ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"],
     )
     return list(dict.fromkeys([effective_primary] + env_list + list(base_list) + list(fallbacks)))
+
+
+def all_models_overloaded(codes: List[Optional[int]]) -> bool:
+    """Model başına son hata kodları: hepsi 503/504 mü? Var olmayan (404) modeller sayılmaz."""
+    real = [c for c in codes if c != 404]
+    return bool(real) and all(c in (503, 504) for c in real)
 
 
 def classify_gemini_error(exc: Exception) -> Tuple[Optional[int], bool, bool]:
@@ -189,6 +196,7 @@ def generate_gemini_text_with_fallback(
 
     last_exc: Optional[Exception] = None
     last_code: Optional[int] = None
+    model_codes: Dict[str, Optional[int]] = {}
 
     for model_idx, model_name in enumerate(candidates, start=1):
         for attempt in range(1, max_attempts + 1):
@@ -211,6 +219,7 @@ def generate_gemini_text_with_fallback(
                 last_exc = exc
                 code, retry_same, allow_fallback = classify_gemini_error(exc)
                 last_code = code
+                model_codes[model_name] = code
                 detail = str(exc).replace(api_key, "***") if api_key else str(exc)
                 logger.error(
                     f"[{context_tag}] Google Gemini API Hatası | Model='{model_name}' "
@@ -236,6 +245,7 @@ def generate_gemini_text_with_fallback(
         user_message=format_turkish_ai_error_message(last_exc),
         upstream_error=last_exc,
         status_code=last_code,
+        overloaded=all_models_overloaded(list(model_codes.values())),
     )
 
 

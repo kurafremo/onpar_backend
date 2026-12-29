@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 import models
 from models import to_decimal
 from services.part_resolver import looks_like_ean
-from services.web_evidence import BLOCK_COOLDOWN_SEC, canonical_code, host_of
+from services.web_evidence import BLOCK_COOLDOWN_SEC, canonical_code, host_of, scrub_pii
 
 AGENT_PRICING = "PRICING"
 AGENT_INVOICE = "INVOICE_PARSER"
@@ -128,15 +128,55 @@ def _locked_domain(db: Session, domain: str) -> models.DomainReliability:
     return row
 
 
-def _rescore(row: models.DomainReliability) -> None:
-    row.reliability_score = compute_score(
-        row.approved_count, row.rejected_count, row.zero_or_empty_count, row.bot_block_count
-    )
+# Skor sayaçlardan hesaplanır; sıfırlamada sayaçlar silinmez, o anki değerleri burada tutulur ve
+# sonraki hesaplardan düşülür. Aksi halde ilk taramada skor eski değerine dönerdi.
+SCORE_BASELINE_KEY = "domain_score_baselines"
+_SCORE_FIELDS = ("approved_count", "rejected_count", "zero_or_empty_count", "bot_block_count")
+
+
+def _score_baselines(db: Session) -> Dict[str, List[int]]:
+    raw = db.query(models.AppSetting.value).filter(models.AppSetting.key == SCORE_BASELINE_KEY).scalar()
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _rescore(row: models.DomainReliability, baselines: Dict[str, List[int]]) -> None:
+    base = baselines.get(row.domain) or [0, 0, 0, 0]
+    row.reliability_score = compute_score(*(max(0, getattr(row, f) - b) for f, b in zip(_SCORE_FIELDS, base)))
+
+
+def reset_domain_score(db: Session, domain: str, user_id: Optional[int] = None) -> Optional[models.DomainReliability]:
+    """Skoru 50'ye döndürür, sayaçları korur. Domain yoksa None."""
+    # Kilit sırası taramayla aynı: önce domain satırı.
+    row = db.query(models.DomainReliability).filter(models.DomainReliability.domain == domain).with_for_update().first()
+    if row is None:
+        return None
+    table = models.AppSetting
+    query = db.query(table).filter(table.key == SCORE_BASELINE_KEY).with_for_update()
+    setting = query.first()
+    if setting is None:
+        setting = table(key=SCORE_BASELINE_KEY, value="{}")
+        try:
+            with db.begin_nested():
+                db.add(setting)
+        except IntegrityError:  # aynı anda başka yönetici ekledi
+            setting = query.one()
+    db.refresh(setting)
+    baselines = _score_baselines(db)
+    baselines[domain] = [getattr(row, f) for f in _SCORE_FIELDS]
+    setting.value, setting.updated_by = json.dumps(baselines), user_id
+    row.reliability_score = to_decimal(DEFAULT_SCORE)
+    db.flush()
+    return row
 
 
 def record_scan_outcomes(db: Session, outcomes: Dict[str, str], now: Optional[datetime] = None) -> None:
     """Bir ürün taramasında denenen domain'lerin sayaçlarını günceller ({domain: OUTCOME_*})."""
     now = now or _now()
+    baselines = _score_baselines(db) if outcomes else {}
     for domain in sorted(outcomes or {}):  # sabit kilit sırası
         outcome = outcomes[domain]
         row = _locked_domain(db, domain)
@@ -151,7 +191,7 @@ def record_scan_outcomes(db: Session, outcomes: Dict[str, str], now: Optional[da
             row.cooldown_until = now + timedelta(seconds=BLOCK_COOLDOWN_SEC)
         if outcome == OUTCOME_VALID and row.cooldown_until and _aware(row.cooldown_until) <= now:
             row.cooldown_until = None
-        _rescore(row)
+        _rescore(row, baselines)
     db.flush()
 
 
@@ -222,11 +262,12 @@ def record_price_decisions(db: Session, decisions: List[PriceDecision], user_id:
         ))
         if domain:
             tally.setdefault(domain, [0, 0])[0 if approved else 1] += 1
+    baselines = _score_baselines(db) if tally else {}
     for domain in sorted(tally):  # sabit kilit sırası
         row = _locked_domain(db, domain)
         row.approved_count += tally[domain][0]
         row.rejected_count += tally[domain][1]
-        _rescore(row)
+        _rescore(row, baselines)
     db.flush()
 
 
@@ -742,4 +783,141 @@ def agent_metrics(db: Session, days: int = 7, now: Optional[datetime] = None) ->
                 "categories": _sale_category_metrics(db, since),
             },
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Teşhis özeti (GET /api/admin/agents/diagnostics)
+# ---------------------------------------------------------------------------
+MAX_EVIDENCE_ROWS = 20
+MAX_OEM_WARNINGS = 200
+OEM_ISSUE_LABELS = {
+    "BARCODE_IN_OEM": "OEM alanında barkod var",
+    "COMBINED_CODES": "Birden fazla kod birleşik yazılmış",
+    "EMPTY_OEM": "OEM boş",
+    "DUPLICATE_OEM": "Aynı OEM birden fazla kartta",
+}
+_EMPTY_OEM = {"", "UNKNOWN", "NONE", "NULL", "YOK", "BILINMIYOR"}
+
+
+def oem_issues(oem: Optional[str], barcode: Optional[str]) -> List[str]:
+    """Tek kartın OEM alanındaki sorunlar (tekrar kontrolü hariç)."""
+    text = (oem or "").strip()
+    code = canonical_code(text)
+    if code in _EMPTY_OEM:
+        return ["EMPTY_OEM"]
+    issues = []
+    if re.fullmatch(r"\d{13}", code) or looks_like_ean(text) or (barcode and code == canonical_code(barcode)):
+        issues.append("BARCODE_IN_OEM")
+
+    def is_code(part: str) -> bool:
+        return len(part) >= 5 and bool(re.search(r"\d", part))
+
+    # "8200 768 913" tek koddur; boşlukla ayrılanlar ancak her iki yan da uzun kodsa birleşik sayılır.
+    separated = [canonical_code(p) for p in re.split(r"[/,;|+\n]", text)]
+    spaced = [canonical_code(p) for p in text.split()]
+    if sum(map(is_code, separated)) >= 2 or sum(1 for p in spaced if len(p) >= 7 and is_code(p)) >= 2:
+        issues.append("COMBINED_CODES")
+    return issues
+
+
+def oem_quality_report(db: Session) -> Dict[str, Any]:
+    """Aktif stok kartlarında OEM veri kirliliği (salt okunur)."""
+    part = models.SparePart
+    rows = (
+        db.query(part.id, part.name, part.brand, part.oem_code, part.barcode)
+        .filter(part.is_deleted == False)  # noqa: E712
+        .order_by(part.id).all()
+    )
+    same: Dict[str, List[int]] = {}
+    for r in rows:
+        code = canonical_code(r.oem_code)
+        if code not in _EMPTY_OEM:
+            same.setdefault(code, []).append(r.id)
+    counts: Counter = Counter()
+    items = []
+    for r in rows:
+        issues = oem_issues(r.oem_code, r.barcode)
+        others = [i for i in same.get(canonical_code(r.oem_code), []) if i != r.id]
+        if others:
+            issues.append("DUPLICATE_OEM")
+        counts.update(issues)
+        if issues:
+            items.append({
+                "part_id": r.id, "name": r.name, "brand": r.brand, "oem_code": r.oem_code, "barcode": r.barcode,
+                "issues": issues, "duplicate_part_ids": others[:10],
+            })
+    # Aynı OEM'li farklı markalar olağandır; kesin hatalar listede önce gelir, boş OEM'ler en sondadır.
+    order = {"BARCODE_IN_OEM": 0, "COMBINED_CODES": 0, "DUPLICATE_OEM": 1, "EMPTY_OEM": 2}
+    items.sort(key=lambda i: (min(order[x] for x in i["issues"]), i["part_id"]))
+    return {
+        "labels": OEM_ISSUE_LABELS,
+        "counts": {k: counts.get(k, 0) for k in OEM_ISSUE_LABELS},
+        "total_items": len(items),
+        "items": items[:MAX_OEM_WARNINGS],
+    }
+
+
+def _evidence_text(value: Any, limit: int) -> Optional[str]:
+    text = _clip(value, limit * 2)
+    return scrub_pii(re.sub(r"https?://\S+", "", text)).strip()[:limit] or None if text else None
+
+
+def agent_diagnostics(db: Session, days: int) -> Dict[str, Any]:
+    """Son `days` gündeki tarama sorunları. Her ürünün yalnız SON tarama kaydı tutulduğundan sayılar ürün bazındadır."""
+    now = _now()
+    since = now - timedelta(days=days)
+    table, log = models.PendingPriceApproval, models.AgentFeedbackLog
+    rows = (
+        db.query(table.spare_part_id, table.part_name, table.oem_code, table.raw_extracted_data, table.created_at)
+        .filter(table.created_at >= since).order_by(table.created_at.desc(), table.id.desc()).all()
+    )
+    reasons: Counter = Counter()
+    judges: Counter = Counter()
+    anchor: List[Dict[str, Any]] = []
+    samples: List[Dict[str, Any]] = []
+    unavailable = 0
+    for r in rows:
+        try:
+            raw = json.loads(r.raw_extracted_data) if r.raw_extracted_data else {}
+        except ValueError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("reason_code"):
+            reasons[str(raw["reason_code"])] += 1
+        diag = raw.get("diagnostics")
+        if not isinstance(diag, dict):
+            continue
+        if diag.get("judge_mode"):
+            judges[str(diag["judge_mode"])] += 1
+        unavailable += bool(diag.get("llm_unavailable"))
+        head = {
+            "part_id": r.spare_part_id, "part_name": r.part_name, "oem_code": r.oem_code,
+            "scanned_at": _aware(r.created_at).isoformat(),
+        }
+        for target, key in ((anchor, "anchor_rejected"), (samples, "rejected_samples")):
+            for o in (diag.get(key) or [])[:3]:  # tek ürün listeyi doldurmasın
+                if len(target) < MAX_EVIDENCE_ROWS and isinstance(o, dict):
+                    target.append({
+                        **head, "source_name": normalize_domain(o.get("source_name")), "price": o.get("price"),
+                        "title": _evidence_text(o.get("title"), 160), "label": o.get("label"),
+                        "reason": _evidence_text(o.get("reason"), 200),
+                    })
+    errors = (
+        db.query(log.error_type, func.count(log.id))
+        .filter(log.created_at >= since, log.error_type.is_not(None)).group_by(log.error_type).all()
+    )
+    return {
+        "days": days,
+        "since": since.isoformat(),
+        "until": now.isoformat(),
+        "scanned_records": len(rows),
+        "reason_codes": dict(reasons.most_common()),
+        "error_types": dict(sorted(((e, c) for e, c in errors), key=lambda x: (-x[1], x[0]))),
+        "judge_modes": dict(judges.most_common()),
+        "llm_unavailable_count": unavailable,
+        "anchor_rejected": anchor,
+        "rejected_samples": samples,
+        "oem_warnings": oem_quality_report(db),
     }

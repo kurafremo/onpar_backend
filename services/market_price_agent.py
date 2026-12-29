@@ -15,6 +15,9 @@ Query Ladder (sonuç bulunana kadar):
 LLM Hakem: adaylar tek toplu JSON çağrısıyla EXACT_MATCH / EQUIVALENT_OEM / BUNDLE_OR_SET / MISMATCH etiketlenir
 (anahtar yoksa deterministik sezgisel hakem). Alış Fiyatı Çapası: buy_price > 0 ise 0.70x altı / 3.50x üstü elenir.
 Sonuç teşhis edilebilir: match_type + reason_code + reason + ladder izi. Önbellek 48 saat.
+
+Gürültü süzgeci (hakemden önce): kodu geçmeyen ilanlardan farklı parça tipi veya sektör dışı siteye ait olanlar atılır.
+LLM devre kesicisi: tüm Gemini modelleri 503/504 verirse 10 dakika boyunca yalnız sezgisel hakem + ddgs kullanılır.
 """
 
 from __future__ import annotations
@@ -42,14 +45,15 @@ from services.agent_learning import (
     order_by_reliability,
 )
 from services.web_evidence import (
+    CircuitBreaker,
     canonical_code,
     compliant_fetch,
-    ddgs_search,
     extract_jsonld_products,
     gemini_grounded_json,
     host_of,
     looks_blocked,
     optional_search,
+    patient_ddgs_search,
     scrub_pii,
     site_breaker,
 )
@@ -80,6 +84,16 @@ REASON_JUDGE_REJECTED_ALL = "JUDGE_REJECTED_ALL"
 REASON_ANCHOR_REJECTED = "ANCHOR_REJECTED"
 REASON_NO_LISTINGS = "NO_LISTINGS"
 REASON_BOT_BLOCK = "BOT_BLOCK"
+REASON_LLM_UNAVAILABLE = "LLM_UNAVAILABLE"
+
+# Tüm modellerin 503/504 verdiği TEK zincir devreyi açar; sonraki ürünler 4 modeli yeniden beklemez.
+LLM_COOLDOWN_SEC = 600.0
+_LLM_KEY = "gemini"
+llm_breaker = CircuitBreaker(threshold=1, cooldown_sec=LLM_COOLDOWN_SEC)
+
+
+def llm_circuit_open() -> bool:
+    return bool(llm_breaker.state().get(_LLM_KEY, {}).get("open"))
 
 # Varsayılan: doğrudan arama sayfası taraması YOK (arama sayfaları çoğunlukla robots ile yasak).
 DEFAULT_SITE_TEMPLATES: List[Dict[str, str]] = []
@@ -96,6 +110,45 @@ _STOPWORDS = {
 _QTY_RE = re.compile(r"\b(\d{1,3})\s*['’`]?\s*(?:l[ıiuü]|adet|pcs|parça)\b", re.I)
 _BUNDLE_WORDS_RE = re.compile(r"\b(koli|paket|bakım\s+seti|bakım\s+kiti|servis\s+seti|kampanya\s+seti)\b", re.I)
 
+
+# Kod geçmeyen ilanlardan hakeme bir basamakta en fazla bu kadarı gider (kategori sayfaları onlarca ilan döndürür).
+MAX_UNCODED_PER_STEP = 20
+
+# Birbirine karışan parça tipleri (Türkçe harfleri sadeleştirilmiş metinde aranır).
+_PART_FAMILIES = {
+    "rot mili": r"\brot (?:mil|kol|cubug)|\baks[iy]+[ae]l",
+    "rot başı": r"\brot bas",
+    "rotil": r"\brotil",
+    "z rot": r"\bz ?rot|\bviraj|\bstabilizator|\bdenge (?:kol|cubug|rot)",
+    "salıncak": r"\bsalincak",
+    "amortisör": r"\bamortisor",
+    "takoz": r"\btakoz",
+    "balata": r"\bbalata",
+    "disk": r"\bdisk",
+    "kaliper": r"\bkaliper",
+    "yağ filtresi": r"\byag filtre",
+    "hava filtresi": r"\bhava filtre",
+    "polen filtresi": r"\b(?:polen|kabin|klima) filtre",
+    "yakıt filtresi": r"\b(?:yakit|mazot|benzin) filtre",
+    "buji": r"\bbuji",
+    "bobin": r"\bbobin",
+    "silecek": r"\bsilecek",
+    "rulman": r"\brulman|\bbilya",
+    "termostat": r"\btermostat",
+    "radyatör": r"\bradyator",
+    "enjektör": r"\benjektor",
+    "su pompası": r"\bsu pompa|\bdevirdaim",
+}
+_PART_FAMILY_RES = {name: re.compile(rx) for name, rx in _PART_FAMILIES.items()}
+# Ad aramasında tırnak içine alınan (birebir istenen) tipler: ön/arka düzen parçaları en çok karışanlardır.
+_QUOTED_FAMILIES = {"rot mili", "rot başı", "rotil", "z rot"}
+
+_OFF_SECTOR_RE = re.compile(
+    r"elektrik|elektronik|aydinlatma|avize|mobilya|kozmetik|parfum|giyim|tekstil|ayakkabi|kirtasiye|kitap|gida|"
+    r"eczane|emlak|oyuncak|zuccaciye|beyazesya|bebek|petshop"
+)
+_AUTO_HOST_RE = re.compile(r"oto|auto|parca|yedek|motor|rulman|filtre|car\b|araba|arac")
+_FOLD_TABLE = str.maketrans("çğıöşüâîû", "cgiosuaiu")
 
 # ---------------------------------------------------------------------------
 # Ayrıştırma yardımcıları (geriye uyumlu)
@@ -247,6 +300,55 @@ def normalize_oem(code: Optional[str]) -> str:
     return "" if c in ("UNKNOWN", "NONE") else c
 
 
+def _tr_lower(text: Optional[str]) -> str:
+    """'MİLİ'.lower() birleşik nokta (i + U+0307) üretip kelimeyi böler; İ önce çevrilir."""
+    return (text or "").replace("İ", "i").lower()
+
+
+def _fold_words(text: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", _tr_lower(text).translate(_FOLD_TABLE)).strip()
+
+
+def part_families(text: Optional[str], brand: Optional[str] = None) -> set:
+    """Metinde geçen bilinen parça tipleri; tanınmıyorsa boş küme."""
+    folded = f" {_fold_words(text)} "
+    b = _fold_words(brand)
+    if b:
+        folded = folded.replace(f" {b} ", " ")
+    return {name for name, rx in _PART_FAMILY_RES.items() if rx.search(folded)}
+
+
+def is_off_sector(url: Optional[str]) -> bool:
+    """Alan adından bariz sektör dışı site (ör. ucelelektrik.com.tr); oto/yedek parça geçen adlar hariç."""
+    host = host_of(url)
+    return bool(host and _OFF_SECTOR_RE.search(host) and not _AUTO_HOST_RE.search(host))
+
+
+def noise_reason(ctx: Dict[str, Any], cand: Dict[str, Any], by_name: bool = False) -> Optional[str]:
+    """Hakeme gönderilmeyecek ilanın gerekçesi; ilan uygunsa None. Ürün kodu geçen ilan asla süzülmez.
+
+    by_name: kodsuz (Marka + Ad) arama; burada ilanın parça adından en az bir kelime taşıması da istenir.
+    """
+    text = " ".join(str(cand.get(k) or "") for k in ("title", "mpn", "sku", "gtin", "snippet", "url"))
+    haystack = canonical_code(text)
+    codes = [canonical_code(str(ctx.get(k) or "")) for k in ("oem_code", "mpn", "barcode")]
+    if any(len(c) >= 4 and c in haystack for c in codes):
+        return None
+    if is_off_sector(cand.get("url")):
+        return "Sektör dışı site"
+    title = cand.get("title")
+    wanted, found = part_families(ctx.get("part_name"), ctx.get("brand")), part_families(title, ctx.get("brand"))
+    if wanted and found and not wanted & found:
+        return f"Farklı parça tipi: {', '.join(sorted(found))}"
+    if by_name and title and not found:
+        brand_words = set(_fold_words(ctx.get("brand")).split())
+        stop = {_fold_words(w) for w in _STOPWORDS}
+        words = [w for w in _fold_words(ctx.get("part_name")).split() if len(w) >= 3 and w not in stop | brand_words]
+        if words and not any(t.startswith(w[:5]) for w in words for t in _fold_words(title).split()):
+            return "Başlıkta parça adı geçmiyor"
+    return None
+
+
 def oem_variants(code: Optional[str]) -> List[str]:
     """Aramada kullanılacak varyantlar: normalize + (farklıysa) orijinal yazım."""
     norm = normalize_oem(code)
@@ -258,15 +360,15 @@ def oem_variants(code: Optional[str]) -> List[str]:
 
 def base_part_type(part_name: Optional[str], brand: Optional[str] = None, category: Optional[str] = None) -> str:
     """Parça adından temel parça tipini çıkarır: 'Fren Balatası Ön Clio 4 7701208265' → 'fren balatası'."""
-    brand_words = {w for w in re.findall(r"[a-zçğıöşü0-9]+", (brand or "").lower())}
+    brand_words = {w for w in re.findall(r"[a-zçğıöşü0-9]+", _tr_lower(brand))}
     words = [
         w
-        for w in re.findall(r"[a-zçğıöşü0-9]+", (part_name or "").lower())
+        for w in re.findall(r"[a-zçğıöşü0-9]+", _tr_lower(part_name))
         if len(w) >= 3 and w not in _STOPWORDS and w not in brand_words and not re.search(r"\d", w)
     ]
     if words:
         return " ".join(words[:2])
-    return (category or "").strip().lower()
+    return _tr_lower(category).strip()
 
 
 def build_query_ladder(
@@ -302,7 +404,15 @@ def build_query_ladder(
     if b and name:
         veh = " ".join((vehicle or "").split())[:60]
         lead = () if b.lower() in name.lower() else (b,)
-        q = " ".join(x for x in (*lead, name, veh) if x)
+        wanted = part_families(name, b) & _QUOTED_FAMILIES
+        words = name.split()
+        if (oem_n or mpn_n) and len(wanted) == 1 and " " in next(iter(wanted)):
+            # Kod düşünce "rot mili" araması rotil ilanlarıyla dolar: iki kelimelik tip birebir istenir.
+            for i in range(len(words) - 1):
+                if part_families(f"{words[i]} {words[i + 1]}") & wanted:
+                    words[i:i + 2] = [f'"{words[i]} {words[i + 1]}"']
+                    break
+        q = " ".join(x for x in (*lead, *words, veh) if x)
         steps.append({"step": 5, "label": "Marka + Ürün Adı + Araç", "query": q[:160], "code": None})
     return steps
 
@@ -329,11 +439,11 @@ def default_resolver(ean: str) -> Dict[str, Any]:
     try:
         from services.part_resolver import resolve_part
 
-        res = resolve_part(None, ean, api_key=os.getenv("GEMINI_API_KEY") or "")
+        res = resolve_part(None, ean, api_key="" if llm_circuit_open() else os.getenv("GEMINI_API_KEY") or "")
         if res.get("verified"):
             return {"oem_code": res.get("oem_code"), "mpn": res.get("manufacturer_code"), "brand": res.get("brand")}
     except Exception as exc:
-        logger.info(f"[LADDER] EAN çözümleme başarısız: {exc}")
+        logger.info(f"[LADDER] EAN çözümleme başarısız: {type(exc).__name__}")
     return {}
 
 
@@ -393,7 +503,7 @@ def _judge_prompt(ctx: Dict[str, Any], rows: List[Dict[str, Any]]) -> str:
 
 
 def _gemini_judge(api_key: str, ctx: Dict[str, Any], rows: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
-    if not api_key or os.getenv("WEB_EVIDENCE_OFFLINE") == "1":
+    if not api_key or os.getenv("WEB_EVIDENCE_OFFLINE") == "1" or not llm_breaker.allow(_LLM_KEY):
         return None
     try:
         from services.llm_extractor import generate_gemini_text_with_fallback
@@ -412,7 +522,9 @@ def _gemini_judge(api_key: str, ctx: Dict[str, Any], rows: List[Dict[str, Any]])
             data = data.get("results") or data.get("items") or []
         return data if isinstance(data, list) else None
     except Exception as exc:
-        logger.info(f"[JUDGE] LLM hakem çağrısı başarısız, sezgisel hakeme düşülüyor: {exc}")
+        if getattr(exc, "overloaded", False):
+            llm_breaker.failure(_LLM_KEY)
+        logger.info(f"[JUDGE] LLM hakem çağrısı başarısız, sezgisel hakeme düşülüyor: {type(exc).__name__}")
         return None
 
 
@@ -440,7 +552,7 @@ def judge_candidates(
     try:
         verdicts = judge_fn(ctx, rows) if judge_fn else _gemini_judge(api_key or "", ctx, rows)
     except Exception as exc:
-        logger.info(f"[JUDGE] hakem hatası: {exc}")
+        logger.info(f"[JUDGE] hakem hatası: {type(exc).__name__}")
     by_i: Dict[int, Dict[str, Any]] = {}
     for v in verdicts or []:
         if isinstance(v, dict):
@@ -513,19 +625,26 @@ def _clean_offer(o: Dict[str, Any], tier: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def _default_grounding(api_key: Optional[str], prompt: str, tag: str):
+    """Devre açıkken Gemini'yi beklemez; tüm modeller 503/504 verirse devreyi açar."""
+    if api_key and not llm_breaker.allow(_LLM_KEY):
+        return None, [], None
+    return gemini_grounded_json(api_key, prompt, tag, on_overloaded=lambda: llm_breaker.failure(_LLM_KEY))
+
+
 def _grounding_offers(api_key: Optional[str], query: str, ctx: Dict[str, Any], grounding_fn) -> Tuple[List[Dict[str, Any]], bool]:
     variants = ", ".join(oem_variants(ctx.get("oem_code")) + oem_variants(ctx.get("mpn"))) or "-"
     prompt = f"""
 Türkiye'deki oto yedek parça satıcılarında şu sorguyla GÜNCEL TL satış fiyatlarını Google'da ara: "{query}"
 Ürün bağlamı: Marka "{ctx.get('brand') or '-'}" | Parça "{ctx.get('part_name') or '-'}" | Kod varyantları: {variants}
 | Araç: "{ctx.get('vehicle') or '-'}".
-Yalnız gerçekten gördüğün ilanları yaz, uydurma. Koli/set fiyatlarını dahil etme. Satıcı kişi adı/telefon/e-posta YAZMA.
+Yalnız gerçekten gördüğün ilanları yaz, uydurma. Koli/set fiyatlarını ve farklı parça tiplerini dahil etme. Satıcı kişi adı/telefon/e-posta YAZMA.
 SADECE JSON dizi döndür: [{{"url": "ilan linki", "price": 0.0, "title": "ilan başlığı", "brand": "marka"}}]
 """.strip()
     try:
         data, sources, _model = grounding_fn(api_key, prompt, "PRICE_GROUNDING")
     except Exception as exc:
-        logger.info(f"[GROUNDING] hata: {exc}")
+        logger.info(f"[GROUNDING] hata: {type(exc).__name__}")
         return [], False
     if isinstance(data, dict):
         data = data.get("offers") or data.get("results") or []
@@ -632,6 +751,20 @@ def _dedupe(offers: List[Dict[str, Any]], seen: set) -> List[Dict[str, Any]]:
     return out
 
 
+def _limit_uncoded(ctx: Dict[str, Any], offers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Ürün kodu geçen ilanların hepsi kalır; kodsuz olanlar basamak başına sınırlanır."""
+    codes = [c for c in (canonical_code(str(ctx.get(k) or "")) for k in ("oem_code", "mpn", "barcode")) if len(c) >= 4]
+    out, uncoded = [], 0
+    for o in offers:
+        text = canonical_code(" ".join(str(o.get(k) or "") for k in ("title", "mpn", "sku", "gtin", "url")))
+        if not any(c in text for c in codes):
+            uncoded += 1
+            if uncoded > MAX_UNCODED_PER_STEP:
+                continue
+        out.append(o)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Ana giriş
 # ---------------------------------------------------------------------------
@@ -685,8 +818,8 @@ def research_prices(
             return res
 
     tracker = _DomainTracker(fetch, domain_health)
-    g_fn = grounding_fn or gemini_grounded_json
-    s_fn = search_fn or ddgs_search
+    g_fn = grounding_fn or _default_grounding
+    s_fn = search_fn or patient_ddgs_search
     o_fn = optional_search_fn or optional_search
     key = api_key if api_key is not None else (os.getenv("GEMINI_API_KEY") or "")
     warnings: List[str] = []
@@ -731,7 +864,7 @@ def research_prices(
             "raw_offer_count": 0, "rejected_offer_count": 0, "tiers_used": [], "ladder": ladder_trace,
             "judge_mode": "NONE", "judge_summary": {}, "anchor_rejected": [], "equivalent_reference": None,
             "warnings": ["Ürüne OEM veya üretici kodu ekleyin."],
-            "domain_outcomes": {},
+            "domain_outcomes": {}, "llm_unavailable": False, "rejected_samples": [],
             "duration_seconds": round(time.monotonic() - started, 2),
         }
 
@@ -751,6 +884,19 @@ def research_prices(
     equiv_kept: List[Dict[str, Any]] = []
     anchor_rejected: List[Dict[str, Any]] = []
     judge_modes: set = set()
+    noise: List[Dict[str, Any]] = []
+    llm_unavailable = False
+
+    def _filter(rows: List[Dict[str, Any]], by_name: bool) -> List[Dict[str, Any]]:
+        """Alakasız ilan/adresleri ayırır; fiyatı olanlar kanıt örneği olarak saklanır."""
+        kept = []
+        for row in rows:
+            why = noise_reason(ctx, row, by_name)
+            if why is None:
+                kept.append(row)
+            elif row.get("price"):
+                noise.append({**row, "label": MISMATCH, "judge_reason": why})
+        return kept
 
     def _tier(t: str) -> None:
         if t not in tiers_used:
@@ -758,8 +904,11 @@ def research_prices(
 
     for step in ladder:
         cands: List[Dict[str, Any]] = []
+        by_name = step["code"] is None
+        noise_before = len(noise)
         _tier("GEMINI_GROUNDING")
         g_offers, grounded = _grounding_offers(key, step["query"], ctx, g_fn)
+        g_offers = _filter(g_offers, by_name)
         cands += g_offers
         for o in g_offers:
             tracker.mark(o.get("url"), OUTCOME_LISTED)
@@ -779,18 +928,20 @@ def research_prices(
                 rows = s_fn(f"{step['query']} fiyat") or []
             except Exception:
                 rows = []
-            cands += _verify_pages([r.get("url") for r in rows], tracker, "DDGS_JSONLD", limit=4)
+            cands += _verify_pages([r.get("url") for r in _filter(rows, by_name)], tracker, "DDGS_JSONLD", limit=4)
         if len(cands) < 2 and (os.getenv("SEARXNG_URL") or os.getenv("SERPER_API_KEY")):
             _tier("SEARX_SERPER")
             try:
                 rows = o_fn(f"{step['query']} fiyat") or []
             except Exception:
                 rows = []
-            cands += _verify_pages([r.get("url") for r in rows], tracker, "OPTIONAL_JSONLD", limit=4)
+            cands += _verify_pages([r.get("url") for r in _filter(rows, by_name)], tracker, "OPTIONAL_JSONLD", limit=4)
 
-        cands = _dedupe(cands, seen)
+        cands = _limit_uncoded(ctx, _filter(_dedupe(cands, seen), by_name))
         if cands:
             judge_modes.add(judge_candidates(ctx, cands, judge_fn=judge_fn, api_key=key))
+        if key and llm_circuit_open():
+            llm_unavailable = True
         all_cands += cands
         step_exact = [c for c in cands if c.get("label") == EXACT_MATCH]
         step_equiv = [c for c in cands if c.get("label") == EQUIVALENT_OEM]
@@ -802,7 +953,7 @@ def research_prices(
         ladder_trace.append({
             "step": step["step"], "label": step["label"], "query": step["query"],
             "grounded": grounded, "candidates": len(cands), "exact": len(k_exact), "equivalent": len(k_equiv),
-            "anchor_rejected": len(r_exact) + len(r_equiv),
+            "anchor_rejected": len(r_exact) + len(r_equiv), "noise_filtered": len(noise) - noise_before,
         })
         if base["query"] is None:
             base["query"] = step["query"]
@@ -826,6 +977,12 @@ def research_prices(
         match_type, summary = "NOT_FOUND", summarize([])
         if not all_cands and blocked and len(blocked) == len(domain_outcomes):
             reason_code, reason = REASON_BOT_BLOCK, f"Denenen siteler erişimi engelledi: {', '.join(blocked[:5])}"
+        elif not all_cands and noise:
+            reason_code = REASON_JUDGE_REJECTED_ALL
+            reason = f"{len(noise)} ilan bulundu ama tamamı farklı parça tipi veya sektör dışı site"
+        elif not all_cands and llm_unavailable:
+            reason_code = REASON_LLM_UNAVAILABLE
+            reason = "Yapay zekâ servisi geçici olarak yanıt vermiyor (503/504); yedek aramada ilan bulunamadı"
         elif not all_cands:
             reason_code, reason = REASON_NO_LISTINGS, "Güncel TL ilan bulunamadı"
         elif anchor_rejected:
@@ -853,6 +1010,7 @@ def research_prices(
         "tiers_used": tiers_used,
         "ladder": ladder_trace,
         "judge_mode": judge_mode_final,
+        "llm_unavailable": llm_unavailable,
         "found_step": found_step if accepted else None,
         "confidence_score": compute_confidence(match_type, accepted, judge_mode_final, found_step) if accepted else 0,
         "judge_summary": judge_summary,
@@ -862,14 +1020,14 @@ def research_prices(
         ],
         "rejected_samples": [
             {"title": c.get("title"), "price": c.get("price"), "label": c.get("label"), "reason": c.get("judge_reason"), "source_name": c.get("source_name")}
-            for c in all_cands if c.get("label") in (BUNDLE_OR_SET, MISMATCH)
+            for c in all_cands + noise if c.get("label") in (BUNDLE_OR_SET, MISMATCH)
         ][:8],
         "equivalent_reference": equiv_summary if match_type == "EXACT" else None,
         "warnings": warnings[:10],
         "domain_outcomes": domain_outcomes,
         "duration_seconds": round(time.monotonic() - started, 2),
     }
-    if accepted:
+    if accepted and not llm_unavailable:  # yapay zekâsız sonuç 48 saat kalıcı olmasın
         with _cache_lock:
             _cache[cache_key] = (time.monotonic(), result)
     return result
@@ -883,4 +1041,5 @@ def clear_cache() -> None:
 def reset_runtime_state() -> None:
     """Testler için: önbellek + devre kesici sıfırlama."""
     clear_cache()
+    llm_breaker.reset()
     site_breaker.reset()

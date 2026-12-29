@@ -43,6 +43,7 @@ class ExtractedMarketData(BaseModel):
     raw_matched_title: Optional[str] = Field(None, description="Eşleşen ilanın ham başlığı")
     vat_included: Optional[bool] = Field(None, description="Fiyat KDV dahil mi (perakende TL ilan)")
     match_type: Optional[str] = Field(None, description="EXACT | EQUIVALENT")
+    diagnostics: Optional[Dict[str, Any]] = Field(None, description="Yönetici teşhis özeti (hakem türü, elenen ilan örnekleri)")
 
     model_config = ConfigDict(extra="ignore")
 
@@ -237,6 +238,7 @@ class AgentRunSummary(BaseModel):
     validation_rejected_items: List[Dict[str, Any]] = []
     scan_report: Optional[List[Dict[str, Any]]] = None
     reason_counts: Optional[Dict[str, int]] = None  # scan_report içindeki reason_code dağılımı
+    llm_unavailable_count: Optional[int] = None  # yapay zekâ 503/504 verdiği için sezgisel hakemle taranan ürün
 
     model_config = ConfigDict(extra="ignore")
 

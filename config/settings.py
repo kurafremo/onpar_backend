@@ -151,10 +151,12 @@ class Settings:
     PRICE_AGENT_MULTI_TIER: bool = os.getenv("PRICE_AGENT_MULTI_TIER", "true").lower() in ("true", "1", "yes")
 
     # --- ZAMANLAYICI (SCHEDULER - CRON) AYARLARI ---
-    # Günde 2 kez çalışma saati (Örn: Sabah 09:00 ve Öğleden sonra 15:00)
+    # Fiyat taraması günde YALNIZ 1 kez, 12:00 Europe/Istanbul. Bilerek sabittir: eski .env dosyalarında kalan
+    # SCHEDULER_CRON_HOURS="9,15" gibi bir değer ikinci taramayı geri getiremez.
     SCHEDULER_ENABLED: bool = os.getenv("SCHEDULER_ENABLED", "true").lower() in ("true", "1", "yes")
-    SCHEDULER_CRON_HOURS: str = os.getenv("SCHEDULER_CRON_HOURS", "9,15")
-    SCHEDULER_CRON_MINUTE: str = os.getenv("SCHEDULER_CRON_MINUTE", "0")
+    SCHEDULER_CRON_HOURS: str = "12"
+    SCHEDULER_CRON_MINUTE: str = "0"
+    SCHEDULER_TIMEZONE: str = "Europe/Istanbul"
     
     # Her taramada incelenecek maksimum parça sayısı (Sunucu kaynaklarını korumak için)
     MAX_PARTS_PER_RUN: int = int(os.getenv("MAX_PARTS_PER_RUN", "30"))
