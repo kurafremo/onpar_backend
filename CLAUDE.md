@@ -36,6 +36,13 @@ Her uç birden çok yol ile yayınlanır; yenisini eklerken kopyala:
 
 Statik yollar (`/api/toros/vehicles/lookup/{plate}`) dinamik yollardan (`/api/toros/vehicles/{vehicle_id}`) **önce** tanımlanmalı.
 
+## Satış defteri
+
+- `GET /api/sales/history`: düz liste (eski istemciler, ana sayfa); toplam `X-Total-Count` başlığında. `/api/sales/history/paged`: sayfa + özet.
+  Özet filtreye uyan bütün kayıtlardan SQL ile hesaplanır. Tarihler TSİ günüdür, UTC'ye `_istanbul_day_start_utc` çevirir.
+- Sıralama `sale_date DESC, id DESC`: sepet kalemleri aynı anı taşır, `id` olmadan sayfalar arasında kayıt atlanır.
+- `unit_buy_price` bu iki uçta Patron/Yönetici olmayana `null` döner; ORM nesnesini değil yanıt nesnesini değiştir.
+
 ## Ajan ölçümü
 
 - `GET /api/admin/agents/metrics?days=7` (yönetici, 1-90) ve Pazartesi 08:30 TSİ Telegram raporu aynı özeti kullanır: `services/agent_learning.py::agent_metrics`.
