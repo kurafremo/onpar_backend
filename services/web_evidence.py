@@ -400,6 +400,34 @@ def extract_jsonld_products(html: str, base_url: Optional[str] = None) -> List[D
 # ---------------------------------------------------------------------------
 # Arama motorları
 # ---------------------------------------------------------------------------
+DDGS_MIN_INTERVAL_SEC = 1.5
+DDGS_RETRY_DELAY_SEC = 3.0
+_ddgs_lock = threading.Lock()
+_ddgs_last = 0.0
+
+
+def patient_ddgs_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
+    """Toplu tarama için: istekler arası bekleme + boş/hatalı sonuçta TEK tekrar.
+
+    ddgs hız sınırını çoğu zaman boş sonuç gibi bildirir; tekrar, geçici NO_LISTINGS'i azaltır.
+    """
+    global _ddgs_last
+    if DDGS is None or os.getenv("WEB_EVIDENCE_OFFLINE") == "1" or os.getenv("PRICE_AGENT_DDGS", "1") == "0":
+        return []
+    rows: List[Dict[str, str]] = []
+    for attempt in range(2):
+        with _ddgs_lock:
+            gap = DDGS_RETRY_DELAY_SEC if attempt else DDGS_MIN_INTERVAL_SEC
+            wait = _ddgs_last + gap - time.monotonic() if _ddgs_last else 0.0
+            if wait > 0 and os.getenv("WEB_EVIDENCE_NO_DELAY") != "1":
+                time.sleep(wait)
+            rows = ddgs_search(query, max_results)
+            _ddgs_last = time.monotonic()
+        if rows:
+            break
+    return rows
+
+
 def ddgs_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
     """DuckDuckGo (ddgs) ücretsiz metin araması."""
     if DDGS is None or os.getenv("WEB_EVIDENCE_OFFLINE") == "1" or os.getenv("PRICE_AGENT_DDGS", "1") == "0":
@@ -491,11 +519,13 @@ def gemini_grounded_json(
     prompt: str,
     context_tag: str = "GROUNDING",
     timeout_ms: int = 30000,
+    on_overloaded: Optional[Callable[[], None]] = None,
 ) -> Tuple[Optional[Any], List[Dict[str, str]], Optional[str]]:
     """Gemini + resmi Google Search Grounding ile JSON yanıt üretir.
 
     Dönüş: (parsed_json | None, kaynaklar [{title,url}], kullanılan_model)
     Kaynaklar `grounding_metadata.grounding_chunks` içinden okunur (gerçek web kanıtı).
+    on_overloaded: denenen tüm modeller 503/504 döndürdüyse bir kez çağrılır.
     """
     key = (api_key or "").strip()
     if not key or os.getenv("WEB_EVIDENCE_OFFLINE") == "1":
@@ -503,7 +533,9 @@ def gemini_grounded_json(
     try:
         from google.genai import types as genai_types
 
-        from services.llm_extractor import build_gemini_model_chain, create_configured_gemini_client
+        from services.llm_extractor import (
+            all_models_overloaded, build_gemini_model_chain, classify_gemini_error, create_configured_gemini_client,
+        )
 
         client = create_configured_gemini_client(api_key=key, timeout_ms=timeout_ms)
         tool = genai_types.Tool(google_search=genai_types.GoogleSearch())
@@ -512,9 +544,11 @@ def gemini_grounded_json(
         logger.warning(f"[{context_tag}] Gemini istemcisi kurulamadı: {type(exc).__name__}")
         return None, [], None
 
+    codes: List[Optional[int]] = []
     for model_name in build_gemini_model_chain()[:4]:
         try:
             resp = client.models.generate_content(model=model_name, contents=prompt, config=config)
+            codes.append(200)
             text = (getattr(resp, "text", None) or "").strip()
             sources: List[Dict[str, str]] = []
             try:
@@ -530,8 +564,11 @@ def gemini_grounded_json(
             if parsed is not None:
                 return parsed, sources, model_name
         except Exception as exc:
+            codes.append(classify_gemini_error(exc)[0])
             logger.info(f"[{context_tag}] Grounding modeli '{model_name}' başarısız: {type(exc).__name__}: {str(exc).replace(key, '***')[:300]}")
             continue
+    if on_overloaded is not None and all_models_overloaded(codes):
+        on_overloaded()
     return None, [], None
 
 

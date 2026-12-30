@@ -29,6 +29,7 @@ if not os.getenv("SQLALCHEMY_DATABASE_URL"):
     sys.exit(1)
 
 import models
+from api.admin_agents_router import admin_agents_router
 from api.ai_router import ai_router
 from api.archive_router import archive_router
 from api.auth_router import FAILED_LOGIN_ATTEMPTS, auth_router
@@ -251,6 +252,7 @@ async def global_unhandled_exception_handler(request: Request, exc: Exception):
 
 # --- MODÜLER ROUTER BAĞLANTILARI ---
 app.include_router(system_router)
+app.include_router(admin_agents_router)
 app.include_router(auth_router)
 app.include_router(parts_router)
 app.include_router(sales_router)
