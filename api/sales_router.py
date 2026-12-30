@@ -39,6 +39,7 @@ from schemas.onpar import (
     SaleHistoryPage,
     SaleHistorySummary,
     SaleResponse,
+    SaleUpdate,
 )
 from services.erp_finance import allocate_proportionally, compute_discount, compute_line_total, split_payment
 from services.pdf_generator import ISTANBUL_TZ, generate_onpar_sale_receipt_pdf
@@ -531,6 +532,13 @@ def _sale_history_query(db: Session, start_date: Optional[date], end_date: Optio
     return q
 
 
+def _sale_response(sale: models.SaleRecord, user: models.User) -> SaleResponse:
+    item = SaleResponse.model_validate(sale)
+    if not is_manager_or_owner(user):  # alış maliyeti yalnız Patron/Yönetici'ye gider
+        item.unit_buy_price = None
+    return item
+
+
 def _sale_page(q, offset: int, limit: int, user: models.User) -> List[SaleResponse]:
     """Yeniden eskiye bir sayfa. Sepet kalemleri aynı anı taşıdığından sıra id ile sabitlenir."""
     rows = (
@@ -540,11 +548,7 @@ def _sale_page(q, offset: int, limit: int, user: models.User) -> List[SaleRespon
         .limit(limit)
         .all()
     )
-    items = [SaleResponse.model_validate(r) for r in rows]
-    if not is_manager_or_owner(user):
-        for item in items:  # alış maliyeti yalnız Patron/Yönetici'ye gider
-            item.unit_buy_price = None
-    return items
+    return [_sale_response(r, user) for r in rows]
 
 
 def _sale_search_filter(term: str):
@@ -807,138 +811,241 @@ def get_onpar_sale_receipt_pdf(
     return inline_pdf_response(filename, pdf)
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _sale_for_change(db: Session, sale_id: int, user: models.User, not_found: str) -> models.SaleRecord:
+    """Düzenlenecek/silinecek satışı kilitler; personel yalnız TSİ bugününün satışına dokunabilir."""
+    manager = is_manager_or_owner(user)
+    if not manager and (user.role or "").strip().lower() in ("mechanic", "usta"):
+        raise HTTPException(status_code=403, detail="Satış kaydını düzenleme veya silme yetkiniz yok.")
+    sale = (
+        db.query(models.SaleRecord)
+        .filter(models.SaleRecord.id == sale_id, models.SaleRecord.is_deleted == False)
+        .with_for_update()
+        .first()
+    )
+    if not sale:
+        raise HTTPException(status_code=404, detail=not_found)
+    if not manager:
+        sold_at = sale.sale_date
+        if sold_at is not None and sold_at.tzinfo is None:
+            sold_at = sold_at.replace(tzinfo=timezone.utc)
+        if sold_at is None or sold_at.astimezone(ISTANBUL_TZ).date() != _utc_now().astimezone(ISTANBUL_TZ).date():
+            raise HTTPException(
+                status_code=403,
+                detail="Personel yalnız bugünün satışlarını düzenleyebilir veya silebilir. Yöneticinize başvurun.",
+            )
+    return sale
+
+
+def _change_reason(reason: Optional[str], user: models.User) -> str:
+    text = (reason or "").strip()
+    if len(text) >= 3:
+        return text
+    if is_manager_or_owner(user):
+        return text or "Belirtilmedi (eski istemci)"
+    raise HTTPException(status_code=400, detail="Değişiklik/silme nedeni zorunludur (en az 3 karakter).")
+
+
+def _audit_sale_change(
+    db: Session, action: str, sale: models.SaleRecord, user: models.User, summary: str, reason: str,
+    req: Optional[Request], now: datetime,
+) -> None:
+    """Denetim kaydı satışla aynı transaction'dadır: kayıt yazılamazsa değişiklik de olmaz."""
+    db.add(
+        models.AuditLog(
+            user_id=user.id,
+            action=action,
+            entity_name="sales",
+            entity_id=sale.id,
+            details=f"{summary} | Neden: {reason} | Kullanıcı: {user.username} ({user.role})",
+            ip_address=get_client_ip(req),
+            created_at=now,
+        )
+    )
+
+
+def _move_customer_balance(
+    db: Session, customer: models.Customer, delta: Decimal, sale: models.SaleRecord, description: str
+) -> None:
+    if delta == Decimal("0.00"):
+        return
+    customer.onpar_balance = to_decimal(to_decimal(customer.onpar_balance) + delta)
+    db.add(
+        models.CustomerTransaction(
+            customer_id=customer.id,
+            transaction_type="BORCLANDIRMA" if delta > 0 else "IADE",
+            ledger_type="ONPAR",
+            amount=abs(delta),
+            sale_id=sale.id,
+            description=description,
+        )
+    )
+
+
 @sales_router.put("/sales/{sale_id}", response_model=SaleResponse)
 @sales_router.put("/sales/{sale_id}/", response_model=SaleResponse)
 @sales_router.put("/api/sales/{sale_id}", response_model=SaleResponse)
 @sales_router.put("/api/sales/{sale_id}/", response_model=SaleResponse)
 def update_sale(
     sale_id: int,
-    sale_in: SaleCreate,
+    sale_in: SaleUpdate,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_admin),
+    current_user: models.User = Depends(get_current_user),
     req: Request = None,
 ):
-    sale = (
-        db.query(models.SaleRecord)
-        .filter(
-            models.SaleRecord.id == sale_id,
-            models.SaleRecord.is_deleted == False,
-        )
-        .with_for_update()
-        .first()
-    )
-    if not sale:
-        raise HTTPException(status_code=404, detail="Guncellenecek satis bulunamadi.")
+    """Satışı düzenler; stok, kasa/cari farkı ve denetim kaydı tek transaction'da yazılır."""
+    sale = _sale_for_change(db, sale_id, current_user, "Guncellenecek satis bulunamadi.")
     if is_toros_virman_sale(sale):
         raise HTTPException(
             status_code=400,
             detail="Toros Tamirhane virman satışı doğrudan düzenlenemez; stok ve kasa bütünlüğü iş emri üzerinden korunmaktadır.",
         )
-
-    if (sale.payment_method or "").strip().lower().startswith("karma"):
+    old_method = (sale.payment_method or "Nakit").strip()
+    if old_method.lower().startswith("karma"):
         raise HTTPException(
             status_code=400,
             detail="Karma/kısmi ödemeli satış bu ekrandan düzenlenemez; 'Tutar Düzelt' veya iptal kullanın.",
         )
-    now = datetime.now(timezone.utc)
-    old_total = to_decimal(sale.total_price)
-    old_method = (sale.payment_method or "Nakit").strip()
-    old_is_credit = old_method.lower() in ("açık hesap", "acik hesap", "veresiye")
-
+    reason = _change_reason(sale_in.reason, current_user)
     new_method = (sale_in.payment_method or old_method).strip()
-    new_is_credit = new_method.lower() in ("açık hesap", "acik hesap", "veresiye")
-    effective_customer_id = (
-        sale_in.customer_id if sale_in.customer_id is not None else sale.customer_id
-    )
+    if new_method.lower().startswith("karma") or new_method.upper() == "TOROS_VIRMAN":
+        raise HTTPException(status_code=400, detail="Satış bu ödeme yöntemine çevrilemez.")
+    new_is_credit = _is_credit_method(new_method)
+    old_customer_id = sale.customer_id
+    new_customer_id = sale_in.customer_id if sale_in.customer_id is not None else old_customer_id
+    if new_is_credit and not new_customer_id:
+        raise HTTPException(status_code=400, detail="Açık Hesap satışı için müşteri seçilmelidir.")
 
-    if new_is_credit and not effective_customer_id:
-        raise HTTPException(
-            status_code=400, detail="Açık Hesap satışı için müşteri seçilmelidir."
+    now = _utc_now()
+    old_qty, new_qty = sale.quantity, sale_in.quantity
+    old_unit = to_decimal(sale.unit_price)
+    new_unit = to_decimal(sale_in.unit_price) if sale_in.unit_price is not None else old_unit
+    old_total = new_total = to_decimal(sale.total_price)
+    if (new_qty, new_unit) != (old_qty, old_unit):
+        new_total = to_decimal(
+            max(Decimal("0.00"), new_unit * Decimal(new_qty) - to_decimal(sale.discount_amount))
         )
+        if new_total * old_qty < old_total * new_qty:  # adet başına net tutar düştü
+            enforce_discount_policy(
+                db, current_user,
+                gross=to_decimal(to_decimal(sale.list_unit_price or old_unit) * Decimal(new_qty)),
+                net=new_total,
+                cost=to_decimal(to_decimal(sale.unit_buy_price) * Decimal(new_qty)),
+                allow_below_cost=bool(sale_in.allow_below_cost),
+            )
 
-    if sale.quantity != sale_in.quantity:
-        qty_diff = sale_in.quantity - sale.quantity
+    old_portion = _sale_credit_portion(sale)
+    old_credit = old_portion if old_customer_id else Decimal("0.00")
+    old_cash = max(Decimal("0.00"), to_decimal(old_total - old_portion))
+    new_credit = new_total if new_is_credit else Decimal("0.00")
+    new_cash = to_decimal(new_total - new_credit)
+
+    # Önce bütün satırlar kilitlenip doğrulanır (parça → cari → kasa), sonra yazılır.
+    part = None
+    if new_qty != old_qty and sale.spare_part_id:
         part = (
             db.query(models.SparePart)
             .filter(models.SparePart.id == sale.spare_part_id)
             .with_for_update()
             .first()
         )
-        if part:
-            if qty_diff > 0 and part.stock_quantity < qty_diff:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Yetersiz stok! Eklemek istediğiniz miktar için stokta yeterli ürün yok. Kalan stok: {part.stock_quantity}",
-                )
-            part.stock_quantity -= qty_diff
-            part.updated_at = now
-        sale.quantity = sale_in.quantity
-        sale.total_price = to_decimal(
-            max(
-                Decimal("0.00"),
-                to_decimal(sale.unit_price) * Decimal(str(sale.quantity))
-                - to_decimal(sale.discount_amount),
+        if part and part.stock_quantity < new_qty - old_qty:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Yetersiz stok! Eklemek istediğiniz miktar için stokta yeterli ürün yok. Kalan stok: {part.stock_quantity}",
             )
-        )
+    customer_ids = set()
+    if old_credit > 0:
+        customer_ids.add(old_customer_id)
+    if new_is_credit:
+        customer_ids.add(new_customer_id)
+    customers = {
+        c.id: c
+        for c in db.query(models.Customer)
+        .filter(models.Customer.id.in_(customer_ids))
+        .order_by(models.Customer.id)
+        .with_for_update()
+        .all()
+    } if customer_ids else {}
+    if new_is_credit and (new_customer_id not in customers or customers[new_customer_id].is_deleted):
+        raise HTTPException(status_code=404, detail="Müşteri bulunamadı.")
 
-    new_total = to_decimal(sale.total_price)
+    if part:
+        part.stock_quantity -= new_qty - old_qty
+        part.updated_at = now
 
-    if old_is_credit and sale.customer_id:
-        old_cust = (
-            db.query(models.Customer)
-            .filter(models.Customer.id == sale.customer_id)
-            .with_for_update()
-            .first()
-        )
-        if old_cust:
-            old_cust.onpar_balance = to_decimal(
-                to_decimal(old_cust.onpar_balance) - old_total
-            )
-    elif not old_is_credit:
-        onpar_kasa = get_or_create_kasa(db, "ONPAR_KASA", for_update=True)
-        onpar_kasa.balance = to_decimal(to_decimal(onpar_kasa.balance) - old_total)
-        onpar_kasa.updated_at = now
-
-    if new_is_credit and effective_customer_id:
-        new_cust = (
-            db.query(models.Customer)
-            .filter(
-                models.Customer.id == effective_customer_id,
-                models.Customer.is_deleted == False,
-            )
-            .with_for_update()
-            .first()
-        )
-        if not new_cust:
-            db.rollback()
-            raise HTTPException(status_code=404, detail="Müşteri bulunamadı.")
-        new_cust.onpar_balance = to_decimal(
-            to_decimal(new_cust.onpar_balance) + new_total
-        )
+    text = f"Satış Düzenleme (Fiş #{sale.id}): {sale.part_name} x{new_qty}"
+    if new_is_credit and old_customer_id == new_customer_id:
+        _move_customer_balance(db, customers[new_customer_id], to_decimal(new_credit - old_credit), sale, text)
     else:
-        onpar_kasa = get_or_create_kasa(db, "ONPAR_KASA", for_update=True)
-        onpar_kasa.balance = to_decimal(to_decimal(onpar_kasa.balance) + new_total)
-        onpar_kasa.updated_at = now
+        if old_credit > 0 and old_customer_id in customers:
+            _move_customer_balance(db, customers[old_customer_id], -old_credit, sale, text)
+        if new_is_credit:
+            _move_customer_balance(db, customers[new_customer_id], new_credit, sale, text)
 
-    sale.customer_id = effective_customer_id
+    if old_method == new_method:
+        cash_moves = [(to_decimal(new_cash - old_cash), new_method)]
+    else:
+        cash_moves = [(-old_cash, old_method), (new_cash, new_method)]
+    for amount, method in cash_moves:
+        if amount == Decimal("0.00"):
+            continue
+        onpar_kasa = get_or_create_kasa(db, "ONPAR_KASA", for_update=True)
+        onpar_kasa.balance = to_decimal(to_decimal(onpar_kasa.balance) + amount)
+        onpar_kasa.updated_at = now
+        record_cash_transaction(
+            db,
+            kasa=onpar_kasa,
+            direction="IN" if amount > 0 else "OUT",
+            amount=abs(amount),
+            transaction_type="SALE_EDIT",
+            payment_method=method,
+            reference_type="sale",
+            reference_id=sale.id,
+            description=text,
+            user_id=current_user.id,
+            created_at=now,
+        )
+        db.flush()  # sonraki kilitli okuma güncel bakiyeyi görsün
+
+    old_values = (sale.vehicle_plate, sale.buyer_name, sale.note)
+    sale.quantity = new_qty
+    sale.unit_price = new_unit
+    sale.total_price = new_total
+    sale.customer_id = new_customer_id
     sale.payment_method = new_method
-    sale.credit_amount = new_total if new_is_credit else Decimal("0.00")
+    sale.credit_amount = new_credit
     sale.note = sale_in.note
     if sale_in.vehicle_plate is not None:
         sale.vehicle_plate = normalize_vehicle_plate(sale_in.vehicle_plate)
+    if sale_in.buyer_name is not None:
+        sale.buyer_name = sale_in.buyer_name.strip() or None
 
+    changes = [
+        f"{label}: {old if old not in (None, '') else '-'} → {new if new not in (None, '') else '-'}"
+        for label, old, new in (
+            ("Adet", old_qty, new_qty),
+            ("Birim fiyat", old_unit, new_unit),
+            ("Tutar", old_total, new_total),
+            ("Ödeme", old_method, new_method),
+            ("Cari no", old_customer_id, new_customer_id),
+            ("Plaka", old_values[0], sale.vehicle_plate),
+            ("Müşteri", old_values[1], sale.buyer_name),
+            ("Not", old_values[2], sale.note),
+        )
+        if (old or None) != (new or None)
+    ]
+    _audit_sale_change(
+        db, "UPDATE", sale, current_user,
+        f"Satış #{sale.id} düzenlendi ({sale.part_name}) | {' | '.join(changes) or 'Değer değişmedi'}",
+        reason, req, now,
+    )
     db.commit()
     db.refresh(sale)
-    log_audit_trail(
-        db,
-        "UPDATE",
-        "sales",
-        current_user.id,
-        sale.id,
-        f"Satış #{sale.id} güncellendi: {old_total} TL ({old_method}) -> {new_total} TL ({new_method})",
-        get_client_ip(req),
-    )
-    return sale
+    return _sale_response(sale, current_user)
 
 
 @sales_router.delete("/sales/{sale_id}")
@@ -947,30 +1054,21 @@ def update_sale(
 @sales_router.delete("/api/sales/{sale_id}/")
 def delete_sale(
     sale_id: int,
+    reason: Optional[str] = Query(None, max_length=500, description="Silme nedeni (personelde zorunlu)"),
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_admin),
+    current_user: models.User = Depends(get_current_user),
     req: Request = None,
 ):
-    sale = (
-        db.query(models.SaleRecord)
-        .filter(
-            models.SaleRecord.id == sale_id,
-            models.SaleRecord.is_deleted == False,
-        )
-        .with_for_update()
-        .first()
-    )
-    if not sale:
-        raise HTTPException(
-            status_code=404, detail="Silinecek aktif satis bulunamadi."
-        )
+    """Satışı iptal eder (soft-delete); stok, kasa/cari iadesi ve denetim kaydı tek transaction'da yazılır."""
+    sale = _sale_for_change(db, sale_id, current_user, "Silinecek aktif satis bulunamadi.")
     if is_toros_virman_sale(sale):
         raise HTTPException(
             status_code=400,
             detail="Toros Tamirhane virman satışı doğrudan silinemez; stok ve kasa bütünlüğü iş emri üzerinden korunmaktadır.",
         )
 
-    now = datetime.now(timezone.utc)
+    change_reason = _change_reason(reason, current_user)
+    now = _utc_now()
     sale_total = to_decimal(sale.total_price)
     credit_part = _sale_credit_portion(sale)
     cash_part = max(Decimal("0.00"), to_decimal(sale_total - credit_part))
@@ -1030,16 +1128,13 @@ def delete_sale(
 
     sale.is_deleted = True
     sale.deleted_at = now
-    db.commit()
-    log_audit_trail(
-        db,
-        "DELETE",
-        "sales",
-        current_user.id,
-        sale.id,
-        f"Satış #{sale.id} iptal edildi ({sale.part_name} x{sale.quantity}, {sale_total} TL); stok ve cari/kasa iade edildi.",
-        get_client_ip(req),
+    _audit_sale_change(
+        db, "DELETE", sale, current_user,
+        f"Satış #{sale.id} iptal edildi ({sale.part_name}) | Adet: {sale.quantity} → 0 | "
+        f"Tutar: {sale_total} → 0.00 | Ödeme: {sale.payment_method}",
+        change_reason, req, now,
     )
+    db.commit()
     return {
         "status": "success",
         "message": "Satis fişi iptal edildi, stok ve bakiye/kasa iade edildi.",
