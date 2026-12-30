@@ -41,11 +41,18 @@ Statik yollar (`/api/toros/vehicles/lookup/{plate}`) dinamik yollardan (`/api/to
 - `GET /api/sales/history`: düz liste (eski istemciler, ana sayfa); toplam `X-Total-Count` başlığında. `/api/sales/history/paged`: sayfa + özet.
   Özet filtreye uyan bütün kayıtlardan SQL ile hesaplanır. Tarihler TSİ günüdür, UTC'ye `_istanbul_day_start_utc` çevirir.
 - Sıralama `sale_date DESC, id DESC`: sepet kalemleri aynı anı taşır, `id` olmadan sayfalar arasında kayıt atlanır.
-- `unit_buy_price` bu iki uçta Patron/Yönetici olmayana `null` döner; ORM nesnesini değil yanıt nesnesini değiştir.
+- `unit_buy_price` bu iki uçta ve satış düzenlemede Patron/Yönetici olmayana `null` döner (`_sale_response`); ORM nesnesini değil yanıt nesnesini değiştir.
+- `PUT`/`DELETE /api/sales/{id}`: yönetici her tarihte, personel yalnız TSİ bugününün satışında yetkili (aksi 403), usta yetkisiz.
+  `reason` personelde zorunlu (400); şemada opsiyoneldir, çünkü eski yönetici istemcileri göndermez ("Belirtilmedi" yazılır).
+- Düzenleme/silmede stok, kasa/cari hareketi ve `AuditLog` satırı aynı `commit` içindedir; burada `log_audit_trail` kullanma (ayrı commit atar, hatayı yutar).
+  Silme soft-delete'tir. `TOROS_VIRMAN` ve (düzenlemede) `Karma` satış reddedilir. Testler: `tests/test_sale_edit_delete_rbac.py`.
 
 ## Ajan ölçümü
 
 - `GET /api/admin/agents/metrics?days=7` (yönetici, 1-90) ve Pazartesi 08:30 TSİ Telegram raporu aynı özeti kullanır: `services/agent_learning.py::agent_metrics`.
+- Türkçe metni küçültürken düz `.lower()` kullanma (`İ` → `i`+U+0307 kelimeyi böler): `market_price_agent._tr_lower` / `_fold_words`.
+- "Neden bulunamadı?": tarama kaydındaki ham JSON yalnız `agent_learning.scan_detail()` ile dışarı verilir (alan seçimi + `scrub_secrets`).
+  Kullananlar: `PendingApprovalResponse.scan_detail` ve `GET /api/admin/agents/diagnostics/export?days=1-90`. Eski kayıtta `null`.
   Oranlar yüzdedir, payda yoksa `null`. Yalnız sayaç/alan adı/kategori döner; ham ajan çıktısı veya kullanıcı bilgisi ekleme.
 - Telegram mesajları HTML'dir: değişken metni `html.escape` ile yaz. Telegram/DB istisna metnini loglama (token/adres taşır), türünü yaz.
 

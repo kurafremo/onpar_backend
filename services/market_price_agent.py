@@ -29,6 +29,7 @@ import re
 import statistics
 import threading
 import time
+import unicodedata
 import urllib.parse
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -232,10 +233,9 @@ def title_matches(title: str, oem: Optional[str], brand: Optional[str], part_nam
     oem_can = canonical_code(oem)
     if oem_can and len(oem_can) >= 5 and oem_can in t_can:
         return True
-    low = (title or "").lower()
-    b = (brand or "").strip().lower()
-    if b and b not in ("unknown", "-") and b in low and part_name:
-        words = [w for w in re.findall(r"[a-zçğıöşü0-9]{3,}", part_name.lower()) if w not in _STOPWORDS]
+    low = _tr_lower(title)
+    if (brand or "").strip().lower() != "unknown" and _has_brand(brand, title) and part_name:
+        words = [w for w in re.findall(r"[a-zçğıöşü0-9]{3,}", _tr_lower(part_name)) if w not in _STOPWORDS]
         if any(w in low for w in words):
             return True
     return False
@@ -301,12 +301,25 @@ def normalize_oem(code: Optional[str]) -> str:
 
 
 def _tr_lower(text: Optional[str]) -> str:
-    """'MİLİ'.lower() birleşik nokta (i + U+0307) üretip kelimeyi böler; İ önce çevrilir."""
-    return (text or "").replace("İ", "i").lower()
+    """Türkçe güvenli küçük harf.
+
+    'MİLİ'.lower() birleşik nokta (i + U+0307) üretir; harf sınıfına uymayan bu nokta kelimeyi böler
+    ('FİLTRESİ' → 'fi' + 'ltresi'). Ayrışık (NFD) yazılmış ya da önceden .lower() edilmiş adlar da aynı noktayı taşır.
+    """
+    return unicodedata.normalize("NFC", text or "").replace("İ", "i").lower().replace("\u0307", "")
 
 
 def _fold_words(text: Optional[str]) -> str:
     return re.sub(r"[^a-z0-9]+", " ", _tr_lower(text).translate(_FOLD_TABLE)).strip()
+
+
+_FOLDED_STOPWORDS = {_fold_words(w) for w in _STOPWORDS}
+
+
+def _has_brand(brand: Optional[str], *texts: Optional[str]) -> bool:
+    """Marka metinlerden birinde geçiyor mu ('FİLTRON' = 'Filtron' = 'FILTRON')."""
+    b = _fold_words(brand)
+    return bool(b) and any(b in _fold_words(t) for t in texts)
 
 
 def part_families(text: Optional[str], brand: Optional[str] = None) -> set:
@@ -342,8 +355,7 @@ def noise_reason(ctx: Dict[str, Any], cand: Dict[str, Any], by_name: bool = Fals
         return f"Farklı parça tipi: {', '.join(sorted(found))}"
     if by_name and title and not found:
         brand_words = set(_fold_words(ctx.get("brand")).split())
-        stop = {_fold_words(w) for w in _STOPWORDS}
-        words = [w for w in _fold_words(ctx.get("part_name")).split() if len(w) >= 3 and w not in stop | brand_words]
+        words = [w for w in _fold_words(ctx.get("part_name")).split() if len(w) >= 3 and w not in _FOLDED_STOPWORDS | brand_words]
         if words and not any(t.startswith(w[:5]) for w in words for t in _fold_words(title).split()):
             return "Başlıkta parça adı geçmiyor"
     return None
@@ -360,11 +372,11 @@ def oem_variants(code: Optional[str]) -> List[str]:
 
 def base_part_type(part_name: Optional[str], brand: Optional[str] = None, category: Optional[str] = None) -> str:
     """Parça adından temel parça tipini çıkarır: 'Fren Balatası Ön Clio 4 7701208265' → 'fren balatası'."""
-    brand_words = {w for w in re.findall(r"[a-zçğıöşü0-9]+", _tr_lower(brand))}
+    brand_words = set(_fold_words(brand).split())
     words = [
         w
         for w in re.findall(r"[a-zçğıöşü0-9]+", _tr_lower(part_name))
-        if len(w) >= 3 and w not in _STOPWORDS and w not in brand_words and not re.search(r"\d", w)
+        if len(w) >= 3 and _fold_words(w) not in _FOLDED_STOPWORDS | brand_words and not re.search(r"\d", w)
     ]
     if words:
         return " ".join(words[:2])
@@ -400,10 +412,10 @@ def build_query_ladder(
         steps.append({"step": 2, "label": "Marka + Üretici Kodu (MPN)", "query": f"{b} {mpn_n}".strip(), "code": mpn_n})
     if oem_n and part_type:
         steps.append({"step": 3, "label": "Normalize OEM + Parça Tipi", "query": f"{oem_n} {part_type}".strip(), "code": oem_n})
-    name = " ".join((part_name or "").split())
+    name = " ".join(unicodedata.normalize("NFC", part_name or "").replace("\u0307", "").split())
     if b and name:
         veh = " ".join((vehicle or "").split())[:60]
-        lead = () if b.lower() in name.lower() else (b,)
+        lead = () if _has_brand(b, name) else (b,)
         wanted = part_families(name, b) & _QUOTED_FAMILIES
         words = name.split()
         if (oem_n or mpn_n) and len(wanted) == 1 and " " in next(iter(wanted)):
@@ -473,9 +485,8 @@ def heuristic_label(ctx: Dict[str, Any], cand: Dict[str, Any]) -> Tuple[str, str
     ean_text = re.sub(r"\D", "", " ".join(str(cand.get(k) or "") for k in ("gtin", "title", "sku")))
     ean_hit = bool(len(ean_ctx) >= 8 and ean_ctx in ean_text)
     mpn_hit = bool(mpn_n and len(mpn_n) >= 4 and mpn_n in codes_text)
-    brand = (ctx.get("brand") or "").strip().lower()
-    cand_brand = (cand.get("brand") or "").strip().lower()
-    brand_hit = not brand or brand in ("unknown", "-") or brand in title.lower() or (cand_brand and cand_brand == brand)
+    brand = _fold_words(ctx.get("brand"))
+    brand_hit = brand in ("", "unknown") or _has_brand(brand, title) or brand == _fold_words(cand.get("brand"))
     if ean_hit and brand_hit:
         return EXACT_MATCH, "EAN barkod ve marka eşleşti"
     if mpn_hit and brand_hit:

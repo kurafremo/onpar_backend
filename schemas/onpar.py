@@ -139,6 +139,11 @@ class SaleCreate(BaseModel):
     allow_below_cost: Optional[bool] = False
 
 
+class SaleUpdate(SaleCreate):
+    """Satış düzenleme. `reason` personelde zorunludur; eski yönetici istemcileri göndermeyebilir."""
+    reason: Optional[str] = Field(None, max_length=500)
+
+
 class SalePaymentSplit(BaseModel):
     payment_method: str = "Nakit"
     amount: float = Field(..., ge=0, le=10_000_000)

@@ -538,10 +538,8 @@ def enforce_discount_policy(
         if not manager:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=(
-                    f"Zararına satış: net tutar ({net} TL) alış maliyetinin ({cost} TL) altında. "
-                    "Yalnızca Patron onaylayabilir."
-                ),
+                # Alış maliyeti personele yazılmaz
+                detail=f"Zararına satış: net tutar ({net} TL) alış maliyetinin altında. Yalnızca Patron onaylayabilir.",
             )
         if not allow_below_cost:
             raise HTTPException(

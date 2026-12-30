@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 import models
 from config.settings import settings
 from schemas.pricing import ExtractedMarketData, AgentRunSummary
-from services.agent_learning import load_domain_health, record_scan_outcomes
+from services.agent_learning import LADDER_FIELDS, MAX_DETAIL_DOMAINS, MAX_LADDER_STEPS, load_domain_health, record_scan_outcomes
 from services.scraper import scraper
 from services.llm_extractor import llm_extractor, check_brand_compatibility
 from services.notification_service import send_b2b_push_notification, send_telegram_message
@@ -167,6 +167,8 @@ def research_diagnostics(research: Optional[Dict[str, Any]]) -> Optional[Dict[st
         "judge_mode": research.get("judge_mode"),
         "llm_unavailable": bool(research.get("llm_unavailable")),
         "judge_summary": research.get("judge_summary") or {},
+        "ladder": [{k: s.get(k) for k in LADDER_FIELDS} for s in (research.get("ladder") or [])[:MAX_LADDER_STEPS]],
+        "domain_outcomes": dict(list((research.get("domain_outcomes") or {}).items())[:MAX_DETAIL_DOMAINS]),
         "anchor_rejected": [
             {k: o.get(k) for k in ("source_name", "price", "reason")} for o in (research.get("anchor_rejected") or [])[:5]
         ],
@@ -629,6 +631,8 @@ class PricingAgentEngine:
             "brand": part.brand,
             "status": status,
             "reason_code": reason_code,
+            # Araştırmanın kendi gerekçesi yalnız aynı nedene aitse yazılır (ör. ERROR kaydında yanıltmasın)
+            "reason": (research or {}).get("reason") if (research or {}).get("reason_code") == reason_code else reason_detail,
             "note": note_text,
             "diagnostics": research_diagnostics(research),
         }, ensure_ascii=False)

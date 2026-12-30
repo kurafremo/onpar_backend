@@ -104,6 +104,8 @@ class PendingApprovalResponse(BaseModel):
     fetched_at: Optional[datetime] = None
     is_outlier: Optional[bool] = None
     match_type: Optional[str] = None
+    # Yalnız fiyatı bulunamayan/hatalı kayıtta dolu ("Neden?" penceresi); eski taramalarda null
+    scan_detail: Optional[Dict[str, Any]] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -126,6 +128,10 @@ class PendingApprovalResponse(BaseModel):
         for key in ("min_price", "median_price", "max_price", "source_count", "price_sources", "tiers_used"):
             if data.get(key) is None and evidence.get(key) is not None:
                 data[key] = evidence.get(key)
+        if data.get("status") in ("NOT_FOUND", "ERROR"):
+            from services.agent_learning import scan_detail
+
+            data["scan_detail"] = scan_detail(raw)
         return data
 
 
