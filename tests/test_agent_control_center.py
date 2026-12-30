@@ -492,7 +492,7 @@ class TestAdminAgentEndpoints(DbTestCase):
 
         self.login(self.admin)
         for path in ("/feedback-logs?agent_name=PRICING&days=7", "/domains", "/memory/barcodes?q=a",
-                     "/memory/supplier-aliases?q=a", "/diagnostics"):
+                     "/memory/supplier-aliases?q=a", "/diagnostics", "/diagnostics/export"):
             self.assertEqual(self.client.get(BASE + path).status_code, 200)
         self.client.post(BASE + "/domains/bloklu.com/reset-score")
         self.assertGreaterEqual(len(statements), 10)

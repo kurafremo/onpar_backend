@@ -314,6 +314,30 @@ def scrub_pii(text: Optional[str]) -> str:
     return re.sub(r"\s{2,}", " ", t).strip()
 
 
+# Olası gizli değerler: Google/Gemini anahtarı, Telegram bot token'ı, JWT, "Bearer ...", "password=..." ve hata izi
+_SECRET_RES = (
+    re.compile(r"Traceback \(most recent call last\).*", re.S),
+    re.compile(r"\b(?:authorization\s*[:=]\s*)?bearer\s+\S+", re.I),
+    re.compile(r"\beyJ[\w-]{5,}(?:\.[\w-]+)*"),
+    re.compile(r"\bAIza[\w-]{20,}|\bAQ\.[\w-]{20,}"),
+    re.compile(r"\b(?:bot)?\d{6,12}:[\w-]{30,}"),
+    re.compile(r"\b[\w-]*(?:password|passwd|pwd|secret|token|api[_-]?key|şifre|sifre|parola)[\"']?\s*[:=]\s*\S+", re.I),
+)
+_SECRET_ENV_NAMES = re.compile(r"(?:API_KEY|TOKEN|SECRET|SECRET_KEY|PASSWORD)$")
+
+
+def scrub_secrets(text: Optional[str]) -> str:
+    """Dışarı verilen teşhis metninden anahtar, token, şifre, bağlantı adresi ve hata izini siler."""
+    t = text or ""
+    for name, value in os.environ.items():
+        if len(value) >= 8 and _SECRET_ENV_NAMES.search(name.upper()):
+            t = t.replace(value, "")
+    t = re.sub(r"\b[a-z][a-z0-9+.-]*://\S+", "", t, flags=re.I)
+    for rx in _SECRET_RES:
+        t = rx.sub("", t)
+    return re.sub(r"\s{2,}", " ", t).strip()
+
+
 def polite_delay(min_sec: float = 0.4, max_sec: float = 1.4) -> None:
     if os.getenv("WEB_EVIDENCE_NO_DELAY") == "1":
         return

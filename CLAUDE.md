@@ -50,6 +50,9 @@ Statik yollar (`/api/toros/vehicles/lookup/{plate}`) dinamik yollardan (`/api/to
 ## Ajan ölçümü
 
 - `GET /api/admin/agents/metrics?days=7` (yönetici, 1-90) ve Pazartesi 08:30 TSİ Telegram raporu aynı özeti kullanır: `services/agent_learning.py::agent_metrics`.
+- Türkçe metni küçültürken düz `.lower()` kullanma (`İ` → `i`+U+0307 kelimeyi böler): `market_price_agent._tr_lower` / `_fold_words`.
+- "Neden bulunamadı?": tarama kaydındaki ham JSON yalnız `agent_learning.scan_detail()` ile dışarı verilir (alan seçimi + `scrub_secrets`).
+  Kullananlar: `PendingApprovalResponse.scan_detail` ve `GET /api/admin/agents/diagnostics/export?days=1-90`. Eski kayıtta `null`.
   Oranlar yüzdedir, payda yoksa `null`. Yalnız sayaç/alan adı/kategori döner; ham ajan çıktısı veya kullanıcı bilgisi ekleme.
 - Telegram mesajları HTML'dir: değişken metni `html.escape` ile yaz. Telegram/DB istisna metnini loglama (token/adres taşır), türünü yaz.
 

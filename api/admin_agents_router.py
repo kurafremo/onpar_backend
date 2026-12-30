@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 import models
 from api.deps import log_audit_trail, require_admin
 from database import get_db
-from services.agent_learning import agent_diagnostics, normalize_domain, reset_domain_score
+from services.agent_learning import agent_diagnostics, normalize_domain, not_found_report, reset_domain_score
 from services.market_price_agent import llm_circuit_open
 from services.scheduler import agent_scheduler
 from services.web_evidence import site_breaker
@@ -323,4 +323,20 @@ def get_diagnostics(
         **agent_diagnostics(db, days),
         "llm_circuit_open": llm_circuit_open(),
         "schedule": agent_scheduler.schedule_info(),
+    }
+
+
+@_route("GET", "/diagnostics/export")
+def export_diagnostics(
+    days: int = Query(7, ge=1, le=90),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    """Teşhis özeti + Bulunamadı ürün ayrıntıları + site puanları tek JSON'da (salt okunur, gizli değer içermez)."""
+    return {
+        "report": "ONPAR_FIYAT_AJANI_TESHIS",
+        **agent_diagnostics(db, days),
+        "llm_circuit_open": llm_circuit_open(),
+        "not_found": not_found_report(db, days),
+        "domain_reliability": list_domains(db, current_user),
     }

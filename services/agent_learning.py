@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 import models
 from models import to_decimal
 from services.part_resolver import looks_like_ean
-from services.web_evidence import BLOCK_COOLDOWN_SEC, canonical_code, host_of, scrub_pii
+from services.web_evidence import BLOCK_COOLDOWN_SEC, canonical_code, host_of, scrub_pii, scrub_secrets
 
 AGENT_PRICING = "PRICING"
 AGENT_INVOICE = "INVOICE_PARSER"
@@ -859,8 +859,99 @@ def oem_quality_report(db: Session) -> Dict[str, Any]:
 
 
 def _evidence_text(value: Any, limit: int) -> Optional[str]:
-    text = _clip(value, limit * 2)
-    return scrub_pii(re.sub(r"https?://\S+", "", text)).strip()[:limit] or None if text else None
+    text = _clip(value, 4000)  # önce temizle, sonra kırp: yarım kalan anahtar desene uymaz
+    return scrub_pii(scrub_secrets(text))[:limit].strip() or None if text else None
+
+
+# "Neden bulunamadı?" ayrıntısı: tarama kaydına (pending_price_approvals.raw_extracted_data) yazılan alanlar
+LADDER_FIELDS = ("step", "label", "query", "grounded", "candidates", "exact", "equivalent", "anchor_rejected", "noise_filtered")
+MAX_LADDER_STEPS = 10
+MAX_DETAIL_DOMAINS = 30
+MAX_NOT_FOUND_ROWS = 1000
+
+
+def _raw_scan(raw_json: Any) -> Dict[str, Any]:
+    try:
+        raw = json.loads(raw_json) if raw_json else {}
+    except (TypeError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _dicts(value: Any, limit: int) -> List[Dict[str, Any]]:
+    return [v for v in value if isinstance(v, dict)][:limit] if isinstance(value, list) else []
+
+
+def _scalar(value: Any) -> Any:
+    return value if isinstance(value, (bool, int, float)) else _evidence_text(value, 60)
+
+
+def _evidence_row(o: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "source_name": normalize_domain(_clip(o.get("source_name"), 200)), "price": _scalar(o.get("price")),
+        "title": _evidence_text(o.get("title"), 160), "label": _scalar(o.get("label")),
+        "reason": _evidence_text(o.get("reason"), 200),
+    }
+
+
+def scan_detail(raw_json: Any) -> Optional[Dict[str, Any]]:
+    """Ürünün son taramasının ekrana/rapora verilebilir teşhisi. Eski veya bozuk kayıtta None.
+
+    Alanlar tek tek seçilir: saklanan JSON'daki bilinmeyen anahtar, adres (URL) ve gizli değer dışarı çıkmaz.
+    """
+    raw = _raw_scan(raw_json)
+    diag = raw.get("diagnostics") if isinstance(raw.get("diagnostics"), dict) else {}
+    ladder = []
+    for s in _dicts(diag.get("ladder"), MAX_LADDER_STEPS):
+        row = {k: _scalar(s.get(k)) for k in LADDER_FIELDS}
+        # Sorgu kendi kataloğumuzdan gelir; telefon süzgeci barkod/OEM rakamlarını bozacağı için uygulanmaz.
+        row["query"] = scrub_secrets(_clip(s.get("query"), 4000))[:200] or None
+        ladder.append(row)
+    outcomes = diag.get("domain_outcomes") if isinstance(diag.get("domain_outcomes"), dict) else {}
+    domains = {d: _scalar(o) for d, o in ((normalize_domain(k), v) for k, v in outcomes.items()) if d}
+    summary = diag.get("judge_summary") if isinstance(diag.get("judge_summary"), dict) else {}
+    detail = {
+        "reason_code": _scalar(raw.get("reason_code")),
+        "reason": _evidence_text(raw.get("reason"), 300),
+        "judge_mode": _scalar(diag.get("judge_mode")),
+        "judge_summary": {str(k)[:40]: v for k, v in summary.items() if isinstance(v, int)},
+        "llm_unavailable": bool(diag.get("llm_unavailable")),
+        "ladder": ladder,
+        "domain_outcomes": dict(list(domains.items())[:MAX_DETAIL_DOMAINS]),
+        "anchor_rejected": [_evidence_row(o) for o in _dicts(diag.get("anchor_rejected"), 5)],
+        "rejected_samples": [_evidence_row(o) for o in _dicts(diag.get("rejected_samples"), 5)],
+    }
+    return detail if any(detail.values()) else None
+
+
+def not_found_report(db: Session, days: int) -> Dict[str, Any]:
+    """Son `days` günde fiyatı bulunamayan ürünler; ürün başına yalnız en son tarama kaydı değerlendirilir."""
+    table, part = models.PendingPriceApproval, models.SparePart
+    rows = (
+        db.query(
+            table.spare_part_id, table.part_name, table.oem_code, table.status, table.match_type,
+            table.raw_extracted_data, table.created_at, part.brand, part.barcode,
+        )
+        .outerjoin(part, part.id == table.spare_part_id)
+        .filter(table.created_at >= _now() - timedelta(days=days))
+        .order_by(table.created_at.desc(), table.id.desc()).all()
+    )
+    seen: set = set()
+    items = []
+    for r in rows:
+        if r.spare_part_id in seen:
+            continue
+        seen.add(r.spare_part_id)
+        if r.status in ("NOT_FOUND", "ERROR") or r.match_type == "NOT_FOUND":
+            items.append({
+                "part_id": r.spare_part_id, "part_name": r.part_name, "brand": r.brand, "oem_code": r.oem_code,
+                "barcode": r.barcode, "status": r.status, "scanned_at": _aware(r.created_at).isoformat(),
+                "detail": r.raw_extracted_data,
+            })
+    total, items = len(items), items[:MAX_NOT_FOUND_ROWS]
+    for i in items:
+        i["detail"] = scan_detail(i["detail"])
+    return {"total": total, "items": items}
 
 
 def agent_diagnostics(db: Session, days: int) -> Dict[str, Any]:
@@ -878,12 +969,7 @@ def agent_diagnostics(db: Session, days: int) -> Dict[str, Any]:
     samples: List[Dict[str, Any]] = []
     unavailable = 0
     for r in rows:
-        try:
-            raw = json.loads(r.raw_extracted_data) if r.raw_extracted_data else {}
-        except ValueError:
-            continue
-        if not isinstance(raw, dict):
-            continue
+        raw = _raw_scan(r.raw_extracted_data)
         if raw.get("reason_code"):
             reasons[str(raw["reason_code"])] += 1
         diag = raw.get("diagnostics")
@@ -897,13 +983,9 @@ def agent_diagnostics(db: Session, days: int) -> Dict[str, Any]:
             "scanned_at": _aware(r.created_at).isoformat(),
         }
         for target, key in ((anchor, "anchor_rejected"), (samples, "rejected_samples")):
-            for o in (diag.get(key) or [])[:3]:  # tek ürün listeyi doldurmasın
-                if len(target) < MAX_EVIDENCE_ROWS and isinstance(o, dict):
-                    target.append({
-                        **head, "source_name": normalize_domain(o.get("source_name")), "price": o.get("price"),
-                        "title": _evidence_text(o.get("title"), 160), "label": o.get("label"),
-                        "reason": _evidence_text(o.get("reason"), 200),
-                    })
+            for o in _dicts(diag.get(key), 3):  # tek ürün listeyi doldurmasın
+                if len(target) < MAX_EVIDENCE_ROWS:
+                    target.append({**head, **_evidence_row(o)})
     errors = (
         db.query(log.error_type, func.count(log.id))
         .filter(log.created_at >= since, log.error_type.is_not(None)).group_by(log.error_type).all()
