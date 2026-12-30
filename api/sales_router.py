@@ -2,14 +2,15 @@
 On-Par Enterprise ERP - Retail POS Sales, Bulk Basket Sales, Sale Ledger & Receipt PDF Router
 """
 
-from datetime import datetime, timezone
+import re
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
-from sqlalchemy import desc, func
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from sqlalchemy import String, cast, desc, false, func, or_
+from sqlalchemy.orm import Session, joinedload
 
 import models
 from api.deps import (
@@ -18,6 +19,7 @@ from api.deps import (
     get_current_user,
     display_vehicle_plate,
     get_or_create_kasa,
+    is_manager_or_owner,
     is_toros_virman_sale,
     inline_pdf_response,
     log_audit_trail,
@@ -29,9 +31,17 @@ from api.deps import (
 )
 from database import get_db
 from models import to_decimal
-from schemas.onpar import PlateSuggestion, SaleAdjustRequest, SaleBulkCreate, SaleCreate, SaleResponse
+from schemas.onpar import (
+    PlateSuggestion,
+    SaleAdjustRequest,
+    SaleBulkCreate,
+    SaleCreate,
+    SaleHistoryPage,
+    SaleHistorySummary,
+    SaleResponse,
+)
 from services.erp_finance import allocate_proportionally, compute_discount, compute_line_total, split_payment
-from services.pdf_generator import generate_onpar_sale_receipt_pdf
+from services.pdf_generator import ISTANBUL_TZ, generate_onpar_sale_receipt_pdf
 
 sales_router = APIRouter(tags=["OnPar POS Satış & Satış Defteri"])
 
@@ -494,27 +504,158 @@ def record_bulk_sale(
     return created_sales
 
 
+# Aynı ödeme yönteminin sahadaki farklı yazımları (tek seçim hepsini getirir)
+_PAYMENT_METHOD_ALIASES: Tuple[Tuple[str, ...], ...] = (
+    ("Havale/EFT", "Havale", "EFT", "Havale / EFT"),
+    ("Açık Hesap", "Acik Hesap", "Veresiye"),
+)
+
+
+def _istanbul_day_start_utc(day: date) -> datetime:
+    """Verilen günün TSİ 00:00 anının UTC karşılığı (10 Aralık 00:00 TSİ = 9 Aralık 21:00 UTC)."""
+    return datetime.combine(day, time.min, tzinfo=ISTANBUL_TZ).astimezone(timezone.utc)
+
+
+def _sale_history_query(db: Session, start_date: Optional[date], end_date: Optional[date]):
+    """Silinmemiş satışlar; iki tarih de TSİ takvim günüdür ve aralığa dahildir."""
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(status_code=400, detail="Başlangıç tarihi bitiş tarihinden sonra olamaz.")
+    q = db.query(models.SaleRecord).filter(models.SaleRecord.is_deleted == False)
+    try:
+        if start_date:
+            q = q.filter(models.SaleRecord.sale_date >= _istanbul_day_start_utc(start_date))
+        if end_date:
+            q = q.filter(models.SaleRecord.sale_date < _istanbul_day_start_utc(end_date + timedelta(days=1)))
+    except OverflowError:
+        raise HTTPException(status_code=400, detail="Geçersiz tarih aralığı.")
+    return q
+
+
+def _sale_page(q, offset: int, limit: int, user: models.User) -> List[SaleResponse]:
+    """Yeniden eskiye bir sayfa. Sepet kalemleri aynı anı taşıdığından sıra id ile sabitlenir."""
+    rows = (
+        q.options(joinedload(models.SaleRecord.work_order))
+        .order_by(desc(models.SaleRecord.sale_date), desc(models.SaleRecord.id))
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    items = [SaleResponse.model_validate(r) for r in rows]
+    if not is_manager_or_owner(user):
+        for item in items:  # alış maliyeti yalnız Patron/Yönetici'ye gider
+            item.unit_buy_price = None
+    return items
+
+
+def _sale_search_filter(term: str):
+    """Müşteri/alıcı adı, parça adı/kodu veya satış no (12, #12, FIS-00012)."""
+    safe = sanitize_like_term(term)
+    if not safe:
+        return None
+    pattern = f"%{safe}%"
+    conditions = [
+        models.SaleRecord.buyer_name.ilike(pattern),
+        models.SaleRecord.part_name.ilike(pattern),
+        models.SaleRecord.customer.has(
+            or_(models.Customer.name.ilike(pattern), models.Customer.company_name.ilike(pattern))
+        ),
+        models.SaleRecord.spare_part.has(
+            or_(models.SparePart.oem_code.ilike(pattern), models.SparePart.barcode.ilike(pattern))
+        ),
+    ]
+    sale_id_text = cast(models.SaleRecord.id, String)
+    receipt = re.fullmatch(r"(?:#|FIS-)0*([0-9]+)", safe, re.IGNORECASE)
+    if receipt:
+        conditions.append(sale_id_text == receipt.group(1))
+    elif re.fullmatch(r"[0-9]+", safe):
+        conditions.append(sale_id_text.ilike(pattern))
+    return or_(*conditions)
+
+
+def _payment_method_filter(method: str):
+    if method.upper() == "TOROS_VIRMAN":
+        return or_(
+            models.SaleRecord.sale_type == "TOROS_VIRMAN",
+            models.SaleRecord.payment_method == "TOROS_VIRMAN",
+        )
+    names = next((group for group in _PAYMENT_METHOD_ALIASES if method in group), (method,))
+    return models.SaleRecord.payment_method.in_(names) & (models.SaleRecord.sale_type != "TOROS_VIRMAN")
+
+
 @sales_router.get("/sales/history", response_model=List[SaleResponse])
 @sales_router.get("/sales/history/", response_model=List[SaleResponse])
 @sales_router.get("/api/sales/history", response_model=List[SaleResponse])
 @sales_router.get("/api/sales/history/", response_model=List[SaleResponse])
 def get_sale_history(
+    response: Response,
     limit: int = Query(100, ge=1, le=500),
     plate: Optional[str] = Query(
         None,
         max_length=20,
         description="Araç plakasına göre filtre (boşluk/büyük-küçük harf duyarsız, kısmi eşleşme). Örn: 34ABC",
     ),
+    start_date: Optional[date] = Query(None, description="TSİ başlangıç günü (dahil)"),
+    end_date: Optional[date] = Query(None, description="TSİ bitiş günü (dahil)"),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    q = db.query(models.SaleRecord).filter(models.SaleRecord.is_deleted == False)
+    """Düz liste (eski istemciler). Filtreye uyan toplam kayıt sayısı `X-Total-Count` başlığındadır."""
+    q = _sale_history_query(db, start_date, end_date)
     norm_plate = normalize_vehicle_plate(plate)
     if norm_plate:
         safe = sanitize_like_term(norm_plate)
         if safe:
             q = q.filter(models.SaleRecord.vehicle_plate.ilike(f"%{safe}%"))
-    return q.order_by(desc(models.SaleRecord.sale_date)).limit(limit).all()
+    response.headers["X-Total-Count"] = str(q.count())
+    return _sale_page(q, offset, limit, current_user)
+
+
+@sales_router.get("/sales/history/paged", response_model=SaleHistoryPage)
+@sales_router.get("/sales/history/paged/", response_model=SaleHistoryPage)
+@sales_router.get("/api/sales/history/paged", response_model=SaleHistoryPage)
+@sales_router.get("/api/sales/history/paged/", response_model=SaleHistoryPage)
+def get_sale_history_paged(
+    start_date: Optional[date] = Query(None, description="TSİ başlangıç günü (dahil)"),
+    end_date: Optional[date] = Query(None, description="TSİ bitiş günü (dahil)"),
+    plate: Optional[str] = Query(None, max_length=20, description="Plaka (kısmi, biçimden bağımsız)"),
+    search: Optional[str] = Query(None, max_length=100, description="Müşteri, parça adı/kodu veya satış no"),
+    payment_method: Optional[str] = Query(None, max_length=50, description="Örn: Nakit, Kredi Kartı, TOROS_VIRMAN"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Satış defteri sayfası. Özet, sayfaya değil filtreye uyan BÜTÜN kayıtlara aittir."""
+    q = _sale_history_query(db, start_date, end_date)
+    # Dolu ama işe yarar karakter içermeyen filtre "filtre yok" sayılmaz; yoksa özet tüm defteri gösterirdi.
+    if plate and plate.strip():
+        safe_plate = sanitize_like_term(normalize_vehicle_plate(plate))
+        q = q.filter(models.SaleRecord.vehicle_plate.ilike(f"%{safe_plate}%") if safe_plate else false())
+    if search and search.strip():
+        condition = _sale_search_filter(search.strip())
+        q = q.filter(condition if condition is not None else false())
+    if payment_method and payment_method.strip():
+        q = q.filter(_payment_method_filter(payment_method.strip()))
+
+    total, amount, discount = q.with_entities(
+        func.count(models.SaleRecord.id),
+        func.sum(models.SaleRecord.total_price),
+        func.sum(models.SaleRecord.discount_amount),
+    ).one()
+    items = _sale_page(q, offset, limit, current_user)
+    return SaleHistoryPage(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=offset + len(items) < total if items else False,
+        summary=SaleHistorySummary(
+            sale_count=total,
+            total_amount=float(to_decimal(amount)),
+            total_discount=float(to_decimal(discount)),
+        ),
+    )
 
 
 @sales_router.get("/sales/plate-suggestions", response_model=List[PlateSuggestion])

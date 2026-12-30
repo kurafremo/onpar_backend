@@ -200,6 +200,22 @@ class SaleResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class SaleHistorySummary(BaseModel):
+    """Filtreye uyan bütün satışların toplamı (sayfa sınırından bağımsız)."""
+    sale_count: int = 0
+    total_amount: float = 0.0
+    total_discount: float = 0.0  # net: satırdaki negatif iskonto (ek ücret) düşülmüştür
+
+
+class SaleHistoryPage(BaseModel):
+    items: List[SaleResponse]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+    summary: SaleHistorySummary
+
+
 class SupplierCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=150)
     contact_info: Optional[str] = None
