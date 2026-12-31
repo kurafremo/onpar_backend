@@ -34,8 +34,8 @@ def require_strong_secret_key(key: str) -> None:
 class Settings:
     # --- PROJE VE GÜVENLİK AYARLARI ---
     PROJECT_NAME: str = "On-Par Otomotiv ERP"
-    VERSION: str = "4.7.0"
-    APP_LATEST_VERSION: str = os.getenv("APP_LATEST_VERSION", "4.7.0")
+    VERSION: str = "4.8.0"
+    APP_LATEST_VERSION: str = os.getenv("APP_LATEST_VERSION", "4.8.0")
     APP_MIN_SUPPORTED_VERSION: str = os.getenv("APP_MIN_SUPPORTED_VERSION", "4.0.0")
     APP_RELEASE_NOTES: str = os.getenv(
         "APP_RELEASE_NOTES",
@@ -46,7 +46,7 @@ class Settings:
     API_VERSION: int = 1
     APP_DOWNLOAD_URL: str = os.getenv(
         "APP_DOWNLOAD_URL",
-        "https://torosoto.com/downloads/OnPar_Toros_ERP_Setup_v4.7.0.exe",
+        "https://torosoto.com/downloads/OnPar_Toros_ERP_Setup_v4.8.0.exe",
     )
 
     # --- TOROS SERVİS FORMU İLETİŞİM BİLGİLERİ --- (boş bırakılan alan PDF'te hiç görünmez)

@@ -1,6 +1,6 @@
 """
 On-Par & Toros Otomotiv ERP & POS - Enterprise Backend Entrypoint
-Version: 4.7.0 (Clean Architecture Modüler Router Mimarisi)
+Version: 4.8.0 (Clean Architecture Modüler Router Mimarisi)
 """
 
 import asyncio
